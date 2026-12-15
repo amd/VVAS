@@ -48,7 +48,7 @@ public:
   /**
    * Constructor - Initialize VART postprocessing
    *
-   * @param json_config JSON configuration string (must include "model-type" field)
+   * @param json_config JSON configuration string (must include "type" field)
    * @param t_info Array of VvasTensorInfo pointers
    * @param num_tensors Number of tensors in t_info array
    * @param batch_size Maximum batch size supported
@@ -105,7 +105,7 @@ private:
    *
    * @param json_config JSON configuration string
    * @return VART PostProcessType enum
-   * @throws std::runtime_error if model-type is invalid
+   * @throws std::runtime_error if type is invalid
    */
   vart::PostProcessType parse_postprocess_type(const std::string& json_config);
 

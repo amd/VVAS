@@ -30,12 +30,13 @@ vvas/
 
 - AMD embedded platform with cross-compilation toolchain
 - SDK must include: vvas-core, GStreamer 1.18+, XRT, VART, ONNX Runtime
+- Board setup — set up your target board with a compatible Vitis AI reference design. For VEK385, see [Software Setup](https://vitisai.docs.amd.com/projects/gen2/en/latest/docs/setup_and_installation/software_setup.html), [Board Setup](https://vitisai.docs.amd.com/projects/gen2/en/latest/docs/setup_and_installation/board_setup.html), and [OSPI and SD Card Boot Flow](https://vitisai.docs.amd.com/projects/gen2/en/latest/docs/setup_and_installation/board_setup_ospi_sd_eou.html).
 
 ## Clone
 
 ```bash
 git clone https://github.com/amd/VVAS.git
-cd vvas
+cd VVAS
 ```
 
 ## Build
@@ -50,7 +51,7 @@ source <sdk-path>/environment-setup-cortexa72-cortexa53-amd-linux
 ./build_install_vvas.sh
 ```
 
-The local embedded build always includes the VEK385 four-camera scripts and
+The local embedded build always includes the VEK385 multi-camera scripts and
 inference configurations in `install/vvas_installer.tar.gz`. Yocto recipes
 can select the `mipi-camera` Meson option independently.
 
@@ -66,7 +67,7 @@ After deploying the tarball to the board:
 
 ```bash
 cd /etc/vvas/examples
-./01_quickstart.sh <input.nv12> <width> <height>
+./01_classify_resnet50_int8.sh <input.nv12> <width> <height>
 ```
 
 See [vvas-examples/README.md](vvas-examples/README.md) for all example scripts
@@ -85,7 +86,7 @@ and configuration details.
 | `vvas_xmulticrop` | Crop multiple regions of interest |
 | `vvas_xfunnel` | Round-robin stream multiplexer |
 | `vvas_xdefunnel` | Stream demultiplexer |
-| `vvas_xtilecompositor` | Compose four DMA-BUF tiles using slot and epoch coordination |
+| `vvas_xtilecompositor` | Compose a rows x columns grid of DMA-BUF tiles (up to 4x4, chosen from the sink pads by default) using slot and epoch coordination |
 
 ## Supported Inference Backends
 
@@ -102,8 +103,8 @@ and configuration details.
 
 ## Documentation
 
-Refer to the VVAS documentation for detailed plugin properties, configuration
-options, and advanced pipeline patterns.
+Refer to the [Vitis Video Analytics SDK User Guide (XD056)](https://docs.amd.com/r/en-US/vitis-video-analytics-sdk)
+for detailed plugin properties, configuration options, and advanced pipeline patterns.
 
 ## License
 

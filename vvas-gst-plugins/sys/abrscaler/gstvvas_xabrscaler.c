@@ -517,6 +517,11 @@ struct _GstVvasXAbrScalerPrivate
   VvasImageProcessInitConfig init_config;
   /** Vvas Image Process library memory bank info */
   VvasImageProcessOutParam out_param;
+  /** Memory bank properties supplied by the caller */
+  gint requested_in_mem_bank;
+  gint requested_out_mem_bank;
+  gboolean in_mem_bank_set;
+  gboolean out_mem_bank_set;
   /** Vvas Image Process param */
   VvasImageProcessParam param;
   /** Interpolation mode property set */
@@ -664,7 +669,8 @@ vvas_xabrscaler_get_pad_template_caps (GstVvasXAbrScaler *self, GstPad *pad)
   VvasImageProcessCapabilities *lib_caps = NULL;
 
   GST_DEBUG_OBJECT (self, "Queried Library Name: %s", self->lib_name);
-  lib_caps = vvas_image_process_get_capabilities (self->lib_name);
+  lib_caps = vvas_image_process_get_capabilities (self->lib_name,
+      self->priv->init_config.lib_config);
   if (!lib_caps) {
     goto error;
   }
@@ -1936,16 +1942,16 @@ gst_vvas_xabrscaler_class_init (GstVvasXAbrScalerClass *klass)
 
   g_object_class_install_property (gobject_class, PROP_IN_MEM_BANK,
       g_param_spec_int ("in-mem-bank", "VVAS Input Memory Bank",
-          "VVAS input memory bank to allocate memory"
-          "If not set, input memory bank will queried from VVAS core module",
+          "Input memory bank for allocation. If omitted, use the board "
+          "config when available. Set -1 to use the scaler library default.",
           -1, G_MAXSHORT, DEFAULT_MEM_BANK,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
           GST_PARAM_MUTABLE_READY));
 
   g_object_class_install_property (gobject_class, PROP_OUT_MEM_BANK,
       g_param_spec_int ("out-mem-bank", "VVAS Output Memory Bank",
-          "VVAS output memory bank to allocate memory"
-          "If not set, output memory bank will queried from VVAS core module",
+          "Output memory bank for allocation. If omitted, use the board "
+          "config when available. Set -1 to use the scaler library default.",
           -1, G_MAXSHORT, DEFAULT_MEM_BANK,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
           GST_PARAM_MUTABLE_READY));
@@ -2339,6 +2345,7 @@ gst_vvas_xabrscaler_set_property (GObject *object, guint prop_id,
     const GValue *value, GParamSpec *pspec)
 {
   GstVvasXAbrScaler *self = GST_VVAS_XABRSCALER (object);
+  GstVvasXAbrScalerPrivate *priv = self->priv;
 
   switch (prop_id) {
     case PROP_LIBRARY_NAME:
@@ -2378,10 +2385,18 @@ gst_vvas_xabrscaler_set_property (GObject *object, guint prop_id,
       break;
 #endif
     case PROP_IN_MEM_BANK:
-      self->in_mem_bank = g_value_get_int (value);
+      priv->requested_in_mem_bank = g_value_get_int (value);
+      priv->in_mem_bank_set = TRUE;
+      self->in_mem_bank = priv->requested_in_mem_bank;
+      if (self->in_mem_bank == DEFAULT_MEM_BANK && priv->vvas_image_process)
+        self->in_mem_bank = priv->out_param.in_mem_bank;
       break;
     case PROP_OUT_MEM_BANK:
-      self->out_mem_bank = g_value_get_int (value);
+      priv->requested_out_mem_bank = g_value_get_int (value);
+      priv->out_mem_bank_set = TRUE;
+      self->out_mem_bank = priv->requested_out_mem_bank;
+      if (self->out_mem_bank == DEFAULT_MEM_BANK && priv->vvas_image_process)
+        self->out_mem_bank = priv->out_param.out_mem_bank;
       break;
     case PROP_INTER_MODE:
       self->priv->init_config.interpolation_mode = g_value_get_int (value);
@@ -2560,12 +2575,14 @@ gst_vvas_xabrscaler_create_core_scaler (GstVvasXAbrScaler *self,
     VvasLogLevel core_log_level)
 {
   GstVvasXAbrScalerPrivate *priv = self->priv;
+  GstVvasMemBankDefaults defaults = { DEFAULT_MEM_BANK, DEFAULT_MEM_BANK };
 
   GST_DEBUG_OBJECT (self, "Creating VVAS Scaler, library name: %s",
       self->lib_name);
 
   /* Get Default scaler caps */
-  priv->caps = vvas_image_process_get_capabilities (self->lib_name);
+  priv->caps = vvas_image_process_get_capabilities (self->lib_name,
+      priv->init_config.lib_config);
   if (!priv->caps) {
     GST_ERROR_OBJECT (self, "Couldn't get scaler caps");
     goto err;
@@ -2583,21 +2600,21 @@ gst_vvas_xabrscaler_create_core_scaler (GstVvasXAbrScaler *self,
     goto err;
   }
 
-  if (self->in_mem_bank >= 0) {
-    /* assign user provided memory bank to set on scaler */
-    priv->out_param.in_mem_bank = self->in_mem_bank;
-  } else {
-    /* get input memory bank from core scaler */
+  if (!priv->in_mem_bank_set || !priv->out_mem_bank_set)
+    gst_vvas_get_mem_bank_defaults (GST_OBJECT (self), GST_CAT_DEFAULT,
+        self->xclbin_path, &defaults);
+
+  self->in_mem_bank = priv->in_mem_bank_set ?
+      priv->requested_in_mem_bank : defaults.in_mem_bank;
+  if (self->in_mem_bank < 0) {
     self->in_mem_bank = priv->out_param.in_mem_bank;
     GST_INFO_OBJECT (self, "input memory bank received from core scaler = %d",
         self->in_mem_bank);
   }
 
-  if (self->out_mem_bank >= 0) {
-    /* assign user provided memory bank to set on scaler */
-    priv->out_param.out_mem_bank = self->out_mem_bank;
-  } else {
-    /* get output memory bank from core scaler */
+  self->out_mem_bank = priv->out_mem_bank_set ?
+      priv->requested_out_mem_bank : defaults.out_mem_bank;
+  if (self->out_mem_bank < 0) {
     self->out_mem_bank = priv->out_param.out_mem_bank;
     GST_INFO_OBJECT (self, "output memory bank received from core scaler = %d",
         self->out_mem_bank);
@@ -2606,10 +2623,8 @@ gst_vvas_xabrscaler_create_core_scaler (GstVvasXAbrScaler *self,
   GST_DEBUG_OBJECT (self, "Scaler: coef_load_type: %d", self->coef_load_type);
   GST_DEBUG_OBJECT (self, "Scaler: interpolation mode: %d",
       self->priv->init_config.interpolation_mode);
-  GST_DEBUG_OBJECT (self, "Scaler: in_mem_bank: %d",
-      priv->out_param.in_mem_bank);
-  GST_DEBUG_OBJECT (self, "Scaler: out_mem_bank: %d",
-      priv->out_param.out_mem_bank);
+  GST_DEBUG_OBJECT (self, "Scaler: in_mem_bank: %d", self->in_mem_bank);
+  GST_DEBUG_OBJECT (self, "Scaler: out_mem_bank: %d", self->out_mem_bank);
   GST_DEBUG_OBJECT (self,
       "Scaler alignment requirements: x[%u], width[%u] stride[%u]",
       priv->caps->alignment_req.x, priv->caps->alignment_req.width,

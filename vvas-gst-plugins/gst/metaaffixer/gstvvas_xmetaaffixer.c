@@ -277,7 +277,7 @@ gst_vvas_xmetaaffixer_class_init (GstVvas_XMetaAffixerClass *klass)
       g_param_spec_int64 ("timeout", "Timeout for collect pads",
           "Timeout in millisec \
           (-1) Disable timeout \
-          Increase the timeout if debug logs are enabled", -1, G_MAXINT64, 0, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY));
+          Increase the timeout if debug logs are enabled", -1, G_MAXINT64, 2000, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY));
 
   _scale_quark = gst_video_meta_transform_scale_get_quark ();
 }

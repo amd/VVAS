@@ -212,7 +212,7 @@ test_pool_lifecycle (void)
         GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   }
 
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
       (fixture.coordinator, leases, GST_VVAS_TILE_COMPOSITION_TILE_COUNT,
           &output), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   gst_vvas_tile_composition_lease_get_identity (output, &output_identity);
@@ -225,9 +225,6 @@ test_pool_lifecycle (void)
   g_assert_nonnull (gst_buffer_add_vvas_tile_composition_lease_meta (master,
           output));
   gst_vvas_tile_composition_lease_unref (output);
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_complete_processing
-      (gst_buffer_get_vvas_tile_composition_lease_meta (master)->lease), ==,
-      GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   gst_buffer_unref (master);
   assert_all_slots_available (&fixture);
 

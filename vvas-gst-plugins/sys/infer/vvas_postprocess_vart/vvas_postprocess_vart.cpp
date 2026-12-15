@@ -51,10 +51,9 @@ extern "C" {
  * It creates a VvasPostProcessVartWrapper that manages VART PostProcess objects.
  *
  * @param json_conf JSON configuration string with fields:
- *                  - "model-type": Required. One of "resnet50", "yolov2", "ssdresnet34"
- *                  - "batch-size": Optional. Default 1
- *                  - "device-index": Optional. Default 0
- *                  - Model-specific parameters (e.g., "topk", "label-file-path")
+ *                  - "type": Required. VART postprocess type, e.g. "softmax",
+ *                    "nms", "softmaxseg", "resnet50", "yolov2", "ssdresnet34"
+ *                  - Type-specific parameters (e.g., "topk", "label-file-path")
  *
  * @param t_info Array of tensor information structures
  * @param num_valid_tensors Number of tensors in t_info array

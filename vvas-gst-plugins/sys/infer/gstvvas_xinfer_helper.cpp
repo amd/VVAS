@@ -23,6 +23,8 @@
 
 #include "gstvvas_xinfer_helper.h"
 
+#include <cstring>
+
 /** @def DEFAULT_MAINTAIN_ASPECT_RATIO
  * @brief Default flag to enable or disable aspect ratio
  */
@@ -482,6 +484,7 @@ gboolean
 read_ppe_config (void* element, json_t * root, PreProcessInfo* pre_proc)
 {
   json_t *value, *config, *quant;
+  json_t *in_mem_bank, *out_mem_bank;
   size_t sz;
 
   if (!pre_proc){
@@ -567,23 +570,29 @@ read_ppe_config (void* element, json_t * root, PreProcessInfo* pre_proc)
     pre_proc->init_config.lib_config = NULL;
   }
 
-  value = json_object_get (config, "in-mem-bank");
-  if (!value || !json_is_integer (value)) {
-    pre_proc->in_mem_bank = DEFAULT_MEM_BANK;
+  in_mem_bank = json_object_get (config, "in-mem-bank");
+  out_mem_bank = json_object_get (config, "out-mem-bank");
+  if (!json_is_integer (in_mem_bank) || !json_is_integer (out_mem_bank)) {
+    GstVvasMemBankDefaults defaults;
+    gst_vvas_get_mem_bank_defaults (GST_OBJECT (element), GST_CAT_DEFAULT,
+        pre_proc->use_software ? nullptr : pre_proc->xclbin_loc, &defaults);
+    pre_proc->in_mem_bank = defaults.in_mem_bank;
+    pre_proc->out_mem_bank = defaults.out_mem_bank;
+  }
+
+  if (!json_is_integer (in_mem_bank)) {
     GST_DEBUG_OBJECT (element, "PPE In mem bank not set. taking default : %d",
         pre_proc->in_mem_bank);
   } else {
-    pre_proc->in_mem_bank = json_integer_value (value);
+    pre_proc->in_mem_bank = json_integer_value (in_mem_bank);
     GST_INFO_OBJECT (element, "In mem bank : %d", pre_proc->in_mem_bank);
   }
 
-  value = json_object_get (config, "out-mem-bank");
-  if (!value || !json_is_integer (value)) {
-    pre_proc->out_mem_bank = DEFAULT_MEM_BANK;
+  if (!json_is_integer (out_mem_bank)) {
     GST_DEBUG_OBJECT (element, "PPE out mem bank not set. taking default : %d",
         pre_proc->out_mem_bank);
   } else {
-    pre_proc->out_mem_bank = json_integer_value (value);
+    pre_proc->out_mem_bank = json_integer_value (out_mem_bank);
     GST_INFO_OBJECT (element, "out mem bank : %d", pre_proc->out_mem_bank);
   }
 
@@ -813,8 +822,7 @@ static gboolean read_onnxrt_config(void* element, json_t* config, InferInfo* inf
   value = json_object_get (onnx_config, "onnxrt-ep");
   if (!value || !json_is_string (value)) {
     infer->ort_info.ep = OnnxRuntimeEP::CPU;
-    GST_INFO_OBJECT (element, "onnxrt-ep config is not set defaulting to CPU");
-    return FALSE;
+    GST_WARNING_OBJECT (element, "onnxrt-ep config is not set defaulting to CPU");
   } else {
     std::string tmp{ lowercase_str(json_string_value (value)) };
     if (tmp == "cpu") {

@@ -89,8 +89,16 @@ static gboolean
 gst_vvas_slave_pool_start (GstBufferPool * pool)
 {
   GstVvasSlavePool *producer_pool = GST_VVAS_SLAVE_POOL_CAST (pool);
+  GstVvasSlavePoolPrivate *priv = producer_pool->priv;
 
-  return producer_pool->priv->configured;
+  if (!priv->configured)
+    return FALSE;
+  /* A producer must activate the pool before acquiring from it, so each
+   * activation starts a new producer session and re-arms its start-up probe
+   * allowance. */
+  gst_vvas_tile_composition_coordinator_begin_tile_startup (priv->coordinator,
+      priv->tile_id);
+  return TRUE;
 }
 
 static gboolean
@@ -289,7 +297,8 @@ gst_vvas_slave_pool_new (GstVvasTileCompositionCoordinator * coordinator,
   g_return_val_if_fail (coordinator != NULL, NULL);
   g_return_val_if_fail (GST_IS_VVAS_MASTER_POOL (master_pool), NULL);
   g_return_val_if_fail (layout != NULL, NULL);
-  g_return_val_if_fail (tile_id < GST_VVAS_TILE_COMPOSITION_TILE_COUNT, NULL);
+  g_return_val_if_fail (tile_id <
+      gst_vvas_tile_composition_layout_get_n_tiles (layout), NULL);
 
   pool = g_object_new (GST_TYPE_VVAS_SLAVE_POOL, NULL);
   gst_object_ref_sink (pool);

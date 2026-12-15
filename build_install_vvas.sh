@@ -67,7 +67,7 @@ if [ ! -f "$OECORE_NATIVE_SYSROOT/usr/share/meson/meson.native" ]; then
 fi
 
 # --- Copy pre-commit hook if this is a git repo ---
-if [[ -d ".git" && -d ".git/hooks" ]]; then
+if [[ -d ".git" && -d ".git/hooks" && -f "./hooks/pre-commit.hook" ]]; then
     cp -f ./hooks/pre-commit.hook .git/hooks/pre-commit
 fi
 

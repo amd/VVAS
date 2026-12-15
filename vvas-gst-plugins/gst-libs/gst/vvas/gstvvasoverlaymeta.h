@@ -45,6 +45,17 @@ GType gst_vvas_overlay_meta_api_get_type (void);
 GST_EXPORT
 const GstMetaInfo *gst_vvas_overlay_meta_get_info (void);
 
+/**
+ * gst_vvas_overlay_meta_append_translated:
+ *
+ * Appends a copy of @src's shapes to @dest, moved from a tile_width x
+ * tile_height frame to (@origin_x, @origin_y) of a master_width x
+ * master_height frame. Every shape is kept inside the tile as vvas_xoverlay
+ * will draw it: strokes are inset by half their thickness and labels are moved
+ * so their whole text box fits, so nothing lands outside the tile.
+ *
+ * Returns: %FALSE if a size is 0.
+ */
 GST_EXPORT
 gboolean gst_vvas_overlay_meta_append_translated (GstVvasOverlayMeta *dest,
     const GstVvasOverlayMeta *src,

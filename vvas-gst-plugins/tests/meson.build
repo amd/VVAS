@@ -23,6 +23,15 @@ tile_composition_layout_test = executable('test-gstvvastilecompositionlayout',
 
 test('gstvvastilecompositionlayout', tile_composition_layout_test)
 
+overlay_meta_test = executable('test-gstvvasoverlaymeta',
+  'test_gstvvasoverlaymeta.c',
+  c_args : gst_plugins_vvas_args,
+  include_directories : [configinc, libsinc],
+  dependencies : [gst_dep, vvasutils_dep, gstvvasoverlaymeta_dep],
+)
+
+test('gstvvasoverlaymeta', overlay_meta_test)
+
 tile_composition_coordinator_test = executable('test-gstvvastilecompositioncoordinator',
   'test_gstvvastilecompositioncoordinator.c',
   c_args : gst_plugins_vvas_args,

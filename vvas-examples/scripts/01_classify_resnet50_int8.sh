@@ -15,8 +15,8 @@
 # limitations under the License.
 ########################################################################
 
-# ResNet50 classification with overlay output.
-# Usage: ./02_classify_resnet50.sh <input.nv12> <width> <height>
+# ResNet50 (INT8) classification with overlay output.
+# Usage: ./01_classify_resnet50_int8.sh <input.nv12> <width> <height>
 
 source "$(dirname $0)/common.sh"
 

@@ -147,13 +147,11 @@ test_output_copy_retires_on_final_meta (void)
     gst_vvas_tile_composition_coordinator_mark_tile_ready (tiles[i], i,
         GST_SECOND / 30);
   }
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
       (coordinator, tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output), ==,
       GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
     gst_vvas_tile_composition_lease_unref (tiles[i]);
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_complete_processing
-      (output), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   gst_vvas_tile_composition_lease_get_identity (output, &identity);
 
   buffer = gst_buffer_new_allocate (NULL, 64, NULL);

@@ -524,7 +524,8 @@ vvas_xmulticrop_get_pad_template_caps (GstVvasXMultiCrop *self, GstPad *pad)
   VvasImageProcessCapabilities *lib_caps = NULL;
 
   GST_DEBUG_OBJECT (self, "Queried Library Name: %s", self->lib_name);
-  lib_caps = vvas_image_process_get_capabilities (self->lib_name);
+  lib_caps = vvas_image_process_get_capabilities (self->lib_name,
+      self->priv->init_config.lib_config);
   if (!lib_caps) {
     goto error;
   }
@@ -4220,7 +4221,8 @@ vvas_xmulticrop_create_context (GstVvasXMultiCrop *self)
 
   GST_DEBUG_OBJECT (self, "Creating VVAS Scaler");
   /* Get Default scaler caps */
-  priv->caps = vvas_image_process_get_capabilities (self->lib_name);
+  priv->caps = vvas_image_process_get_capabilities (self->lib_name,
+      priv->init_config.lib_config);
   if (!priv->caps) {
     GST_ERROR_OBJECT (self, "Couldn't get scaler caps");
     goto error;

@@ -30,7 +30,6 @@ typedef struct
   guint handoff_count;
   GstVvasTileCompositionIdentity expected;
   GstVvasTileCompositionIdentity actual;
-  GstVvasTileCompositionResult complete_result;
 } HandoffContext;
 
 static GstFlowReturn
@@ -69,8 +68,6 @@ handoff_cb (GstElement * sink, GstBuffer * buffer, GstPad * pad,
       GST_VVAS_TILE_COMPOSITION_LEASE_OUTPUT) {
     gst_vvas_tile_composition_lease_get_identity (meta->lease,
         &context->actual);
-    context->complete_result =
-        gst_vvas_tile_composition_coordinator_complete_processing (meta->lease);
     context->received = TRUE;
   }
   g_cond_broadcast (&context->condition);
@@ -187,7 +184,6 @@ run_mixed_front_test (gboolean delayed_pad)
   g_signal_connect (sink, "handoff", G_CALLBACK (handoff_cb), &context);
   g_mutex_init (&context.lock);
   g_cond_init (&context.condition);
-  context.complete_result = GST_VVAS_TILE_COMPOSITION_RESULT_INVALID;
 
   gst_bin_add_many (GST_BIN (pipeline), compositor, capsfilter, sink, NULL);
   g_assert_true (gst_element_link_many (compositor, capsfilter, sink, NULL));
@@ -276,8 +272,6 @@ run_mixed_front_test (gboolean delayed_pad)
   g_assert_cmpuint (context.actual.epoch, ==, context.expected.epoch);
   g_assert_cmpuint (context.actual.layout_version, ==,
       context.expected.layout_version);
-  g_assert_cmpint (context.complete_result, ==,
-      GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   bus = gst_element_get_bus (pipeline);
   for (tile = 0; tile < TILE_COUNT; tile++) {
     GstVvasTileCompositionIdentity queued_identity;

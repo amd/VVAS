@@ -308,8 +308,7 @@ gst_vvas_log_bridge_install (void)
 
   /*
    * Promote-if-unset: when env filters are unset, set DEBUG so the library
-   * admits messages and GST_DEBUG category thresholds control output. See
-   * docs/logging-bridge.md.
+   * admits messages and GST_DEBUG category thresholds control output.
    */
   if (!g_getenv ("VVAS_CORE_DEBUG"))
     g_setenv ("VVAS_CORE_DEBUG", "5", FALSE);
