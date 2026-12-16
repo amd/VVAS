@@ -15,8 +15,8 @@
 # limitations under the License.
 ########################################################################
 
-# YOLOv5n object detection with bounding box overlay.
-# Usage: ./03_detect_yolov5n.sh <input.nv12> <width> <height>
+# YOLOX-m (INT8) object detection with bounding box overlay.
+# Usage: ./02_detect_yoloxm_int8.sh <input.nv12> <width> <height>
 
 source "$(dirname $0)/common.sh"
 

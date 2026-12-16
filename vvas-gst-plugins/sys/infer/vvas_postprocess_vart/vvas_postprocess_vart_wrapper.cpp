@@ -122,7 +122,7 @@ VvasPostProcessVartWrapper::VvasPostProcessVartWrapper(
   }
 
   /** Reserve space for memory mapping (only output tensors) */
-  mapped_memory_.reserve(batch_size * num_output_tensors_);
+  mapped_memory_.reserve((size_t)batch_size * num_output_tensors_);
 
   VVAS_VART_LOG_DEBUG("VvasPostProcessVartWrapper initialized successfully"
     << " (batch_size=" << batch_size
@@ -298,7 +298,7 @@ VvasReturnType VvasPostProcessVartWrapper::run(
   }
 
   /** Validate tensor_memory pointers */
-  for (size_t i = 0; i < cur_batch_size * num_output_tensors_; i++) {
+  for (size_t i = 0; i < (size_t)cur_batch_size * num_output_tensors_; i++) {
     if (!tensor_memory[i]) {
       std::cerr << "Null tensor_memory at index " << i << std::endl;
       return VVAS_RET_ERROR;
@@ -308,9 +308,9 @@ VvasReturnType VvasPostProcessVartWrapper::run(
   try {
     /** Step 1: Map VvasMemory to get data pointers */
     mapped_memory_.clear();
-    mapped_memory_.reserve(cur_batch_size * num_output_tensors_);
+    mapped_memory_.reserve((size_t)cur_batch_size * num_output_tensors_);
 
-    for (size_t i = 0; i < cur_batch_size * num_output_tensors_; i++) {
+    for (size_t i = 0; i < (size_t)cur_batch_size * num_output_tensors_; i++) {
       VvasMemoryMapInfo map_info = {};
       VvasReturnType map_ret = vvas_memory_map(
             tensor_memory[i], VVAS_DATA_MAP_READ, &map_info);
@@ -358,7 +358,7 @@ VvasReturnType VvasPostProcessVartWrapper::run(
       << cur_batch_size << " batches");
 
     /** Step 4: Unmap VvasMemory */
-    for (size_t i = 0; i < cur_batch_size * num_output_tensors_; i++) {
+    for (size_t i = 0; i < (size_t)cur_batch_size * num_output_tensors_; i++) {
       vvas_memory_unmap(tensor_memory[i], &mapped_memory_[i]);
     }
     mapped_memory_.clear();

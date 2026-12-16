@@ -8,9 +8,7 @@
         "mean-b": 103.53,
         "scale-r": 0.01712,
         "scale-g": 0.017507,
-        "scale-b": 0.017429,
-        "in-mem-bank": 2,
-        "out-mem-bank": 2
+        "scale-b": 0.017429
     },
     "infer-config": {
         "model-format": "RGB",
@@ -31,9 +29,8 @@
         "library-path": "/usr/lib/libvvascore_postprocess_vart.so",
         "library-config": {
             "topk": 5,
-            "type": "SOFTMAXSEG",
             "label-file-path": "/etc/vvas/configs/infer/imagenet-classes-1000.txt",
-            "post-process-print": "false"
+            "type": "SOFTMAXSEG"
         }
     }
 }

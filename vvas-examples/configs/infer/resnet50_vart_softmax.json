@@ -22,13 +22,7 @@
     "library-config": {
       "topk": 1,
       "label-file-path": "/etc/vvas/configs/infer/imagenet-classes-1000.txt",
-      "type": "SOFTMAX",
-      "post-process-print": "false",
-      "model-params": {
-        "quant-scale-factors": [
-          4.0
-        ]
-      }
+      "type": "SOFTMAX"
     }
   }
 }

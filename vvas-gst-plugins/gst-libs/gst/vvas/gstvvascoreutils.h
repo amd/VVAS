@@ -87,6 +87,17 @@ inline void vvas_profiler_stats_update (VvasProfilerStats *s, guint64 num_frames
   if (avg_us > s->max_us) s->max_us = avg_us;
 }
 
+typedef struct {
+  gint in_mem_bank;
+  gint out_mem_bank;
+} GstVvasMemBankDefaults;
+
+/* A bank of -1 selects the image-processing library's default. */
+GST_EXPORT
+void gst_vvas_get_mem_bank_defaults (GstObject *object,
+    GstDebugCategory *category, const gchar *xclbin_location,
+    GstVvasMemBankDefaults *defaults);
+
 GST_EXPORT
 VvasLogLevel vvas_get_core_log_level (GstDebugLevel gst_level);
 

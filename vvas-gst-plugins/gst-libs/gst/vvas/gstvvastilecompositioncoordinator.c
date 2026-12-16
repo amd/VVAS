@@ -40,8 +40,8 @@ typedef struct _GstVvasTileCompositionSlot
   gboolean epoch_ref_held;
   gboolean storage_reserved;
   gboolean reservation_in_flight;
-  GstClockTime tile_pts[GST_VVAS_TILE_COMPOSITION_TILE_COUNT];
-  GstClockTime tile_duration[GST_VVAS_TILE_COMPOSITION_TILE_COUNT];
+  GstClockTime tile_pts[GST_VVAS_TILE_COMPOSITION_MAX_TILES];
+  GstClockTime tile_duration[GST_VVAS_TILE_COMPOSITION_MAX_TILES];
   GstVvasTileCompositionAbortReason abort_reason;
 } GstVvasTileCompositionSlot;
 
@@ -53,13 +53,19 @@ struct _GstVvasTileCompositionCoordinator
   GstVvasTileCompositionLayout *layout;
   GstVvasTileCompositionSlot *slots;
   guint max_slots;
+  guint n_tiles;
   guint required_tile_mask;
   guint64 next_epoch;
   guint64 last_published_epoch;
   guint64 flush_generation;
-  guint64 tile_flush_generation[GST_VVAS_TILE_COMPOSITION_TILE_COUNT];
+  guint64 tile_flush_generation[GST_VVAS_TILE_COMPOSITION_MAX_TILES];
   guint tile_flushing_mask;
   guint pool_flushing_mask;
+  guint tile_outstanding[GST_VVAS_TILE_COMPOSITION_MAX_TILES];
+  guint tile_probe_allowance[GST_VVAS_TILE_COMPOSITION_MAX_TILES];
+  guint64 tile_startup_generation[GST_VVAS_TILE_COMPOSITION_MAX_TILES];
+  guint tile_started_mask;
+  guint startup_probe_buffers;
   gboolean flushing;
   gboolean stopping;
   GstVvasTileCompositionReserveSlotFunc reserve_slot;
@@ -74,6 +80,7 @@ struct _GstVvasTileCompositionLease
   GstMiniObject parent;
   GstVvasTileCompositionCoordinator *coordinator;
   GstVvasTileCompositionIdentity identity;
+  guint64 startup_generation;
 };
 
 GST_DEFINE_MINI_OBJECT_TYPE (GstVvasTileCompositionCoordinator,
@@ -113,8 +120,6 @@ gst_vvas_tile_composition_slot_state_name (GstVvasTileCompositionSlotState
       return "WRITING";
     case GST_VVAS_TILE_COMPOSITION_SLOT_READY:
       return "READY";
-    case GST_VVAS_TILE_COMPOSITION_SLOT_PROCESSING:
-      return "PROCESSING";
     case GST_VVAS_TILE_COMPOSITION_SLOT_DOWNSTREAM:
       return "DOWNSTREAM";
     case GST_VVAS_TILE_COMPOSITION_SLOT_RETIRING:
@@ -203,6 +208,9 @@ gst_vvas_tile_composition_lease_new_locked (GstVvasTileCompositionCoordinator *
   lease->identity.layout_version = slot->layout_version;
   lease->identity.role = role;
   lease->identity.tile_id = tile_id;
+  if (role == GST_VVAS_TILE_COMPOSITION_LEASE_TILE &&
+      tile_id < coordinator->n_tiles)
+    lease->startup_generation = coordinator->tile_startup_generation[tile_id];
   return lease;
 }
 
@@ -366,11 +374,15 @@ gst_vvas_tile_composition_coordinator_new_full (GstVvasTileCompositionLayout *
     GDestroyNotify notify, GError ** error)
 {
   GstVvasTileCompositionCoordinator *coordinator;
-  guint valid_mask = (1U << GST_VVAS_TILE_COMPOSITION_TILE_COUNT) - 1;
+  guint n_tiles;
+  guint valid_mask;
   guint i;
 
   g_return_val_if_fail (layout != NULL, NULL);
   g_return_val_if_fail (error == NULL || *error == NULL, NULL);
+
+  n_tiles = gst_vvas_tile_composition_layout_get_n_tiles (layout);
+  valid_mask = (1U << n_tiles) - 1;
 
   gst_vvas_tile_composition_coordinator_ensure_debug_category ();
   if (!max_slots || !required_tile_mask || (required_tile_mask & ~valid_mask)) {
@@ -388,6 +400,7 @@ gst_vvas_tile_composition_coordinator_new_full (GstVvasTileCompositionLayout *
   g_cond_init (&coordinator->condition);
   coordinator->layout = gst_vvas_tile_composition_layout_ref (layout);
   coordinator->max_slots = max_slots;
+  coordinator->n_tiles = n_tiles;
   coordinator->required_tile_mask = required_tile_mask;
   coordinator->next_epoch = 1;
   coordinator->reserve_slot = reserve_slot;
@@ -490,7 +503,7 @@ GstVvasTileCompositionResult
       GST_VVAS_TILE_COMPOSITION_RESULT_INVALID);
   *result_lease = NULL;
 
-  if (tile_id >= GST_VVAS_TILE_COMPOSITION_TILE_COUNT)
+  if (tile_id >= coordinator->n_tiles)
     return GST_VVAS_TILE_COMPOSITION_RESULT_INVALID;
   tile_mask = 1U << tile_id;
   if (!(coordinator->required_tile_mask & tile_mask))
@@ -627,6 +640,7 @@ GstVvasTileCompositionResult
     }
 
     slot->active_tile_leases++;
+    coordinator->tile_outstanding[tile_id]++;
     coordinator->stats.tile_leases_issued++;
     lease = gst_vvas_tile_composition_lease_new_locked (coordinator, slot,
         GST_VVAS_TILE_COMPOSITION_LEASE_TILE, tile_id);
@@ -650,7 +664,7 @@ GstVvasTileCompositionResult
   g_return_val_if_fail (lease != NULL,
       GST_VVAS_TILE_COMPOSITION_RESULT_INVALID);
   if (lease->identity.role != GST_VVAS_TILE_COMPOSITION_LEASE_TILE
-      || lease->identity.tile_id >= GST_VVAS_TILE_COMPOSITION_TILE_COUNT)
+      || lease->identity.tile_id >= lease->coordinator->n_tiles)
     return GST_VVAS_TILE_COMPOSITION_RESULT_INVALID;
 
   coordinator = lease->coordinator;
@@ -686,6 +700,7 @@ GstVvasTileCompositionResult
   }
 
   slot->ready_mask |= tile_mask;
+  coordinator->tile_started_mask |= tile_mask;
   slot->tile_pts[lease->identity.tile_id] = pts;
   slot->tile_duration[lease->identity.tile_id] = duration;
   coordinator->stats.tile_leases_ready++;
@@ -714,7 +729,7 @@ gst_vvas_tile_composition_coordinator_cancel_tile (GstVvasTileCompositionLease *
   g_return_val_if_fail (lease != NULL,
       GST_VVAS_TILE_COMPOSITION_RESULT_INVALID);
   if (lease->identity.role != GST_VVAS_TILE_COMPOSITION_LEASE_TILE
-      || lease->identity.tile_id >= GST_VVAS_TILE_COMPOSITION_TILE_COUNT)
+      || lease->identity.tile_id >= lease->coordinator->n_tiles)
     return GST_VVAS_TILE_COMPOSITION_RESULT_INVALID;
 
   coordinator = lease->coordinator;
@@ -819,7 +834,7 @@ static gboolean
 }
 
 GstVvasTileCompositionResult
-    gst_vvas_tile_composition_coordinator_begin_processing
+    gst_vvas_tile_composition_coordinator_publish
     (GstVvasTileCompositionCoordinator * coordinator,
     GstVvasTileCompositionLease * const *tile_leases, guint n_tile_leases,
     GstVvasTileCompositionLease ** result_output_lease)
@@ -855,8 +870,7 @@ GstVvasTileCompositionResult
     if (!tile_leases[i] ||
         tile_leases[i]->coordinator != coordinator ||
         tile_leases[i]->identity.role != GST_VVAS_TILE_COMPOSITION_LEASE_TILE ||
-        tile_leases[i]->identity.tile_id >=
-        GST_VVAS_TILE_COMPOSITION_TILE_COUNT)
+        tile_leases[i]->identity.tile_id >= coordinator->n_tiles)
       return GST_VVAS_TILE_COMPOSITION_RESULT_INVALID;
 
     current = tile_leases[i]->identity;
@@ -880,6 +894,11 @@ GstVvasTileCompositionResult
       &identity, &slot);
   if (result != GST_VVAS_TILE_COMPOSITION_RESULT_OK)
     goto done;
+  if (coordinator->flushing || coordinator->stopping ||
+      (coordinator->tile_flushing_mask & tile_mask)) {
+    result = GST_VVAS_TILE_COMPOSITION_RESULT_FLUSHING;
+    goto done;
+  }
   if (slot->state == GST_VVAS_TILE_COMPOSITION_SLOT_ABORTING
       || slot->cancelled_mask) {
     result = GST_VVAS_TILE_COMPOSITION_RESULT_ABORTED;
@@ -899,12 +918,21 @@ GstVvasTileCompositionResult
     result = GST_VVAS_TILE_COMPOSITION_RESULT_WAITING;
     goto done;
   }
+  if (slot->epoch <= coordinator->last_published_epoch) {
+    gst_vvas_tile_composition_abort_slot_locked (coordinator, slot,
+        GST_VVAS_TILE_COMPOSITION_ABORT_INVALID_SET);
+    result = GST_VVAS_TILE_COMPOSITION_RESULT_INVALID;
+    goto done;
+  }
 
   slot->consumed_mask = slot->required_mask;
   slot->active_output_leases++;
   slot->output_returned = FALSE;
   gst_vvas_tile_composition_slot_transition (coordinator, slot,
-      GST_VVAS_TILE_COMPOSITION_SLOT_PROCESSING);
+      GST_VVAS_TILE_COMPOSITION_SLOT_DOWNSTREAM);
+  coordinator->last_published_epoch = slot->epoch;
+  coordinator->stats.last_published_epoch = slot->epoch;
+  coordinator->stats.epochs_published++;
   output_lease = gst_vvas_tile_composition_lease_new_locked (coordinator, slot,
       GST_VVAS_TILE_COMPOSITION_LEASE_OUTPUT, G_MAXUINT);
   *result_output_lease = output_lease;
@@ -976,54 +1004,6 @@ GstVvasTileCompositionResult
 }
 
 GstVvasTileCompositionResult
-    gst_vvas_tile_composition_coordinator_complete_processing
-    (GstVvasTileCompositionLease * output_lease) {
-  GstVvasTileCompositionCoordinator *coordinator;
-  GstVvasTileCompositionSlot *slot = NULL;
-  GstVvasTileCompositionResult result;
-
-  g_return_val_if_fail (output_lease != NULL,
-      GST_VVAS_TILE_COMPOSITION_RESULT_INVALID);
-  if (output_lease->identity.role != GST_VVAS_TILE_COMPOSITION_LEASE_OUTPUT)
-    return GST_VVAS_TILE_COMPOSITION_RESULT_INVALID;
-
-  coordinator = output_lease->coordinator;
-  g_mutex_lock (&coordinator->lock);
-  result = gst_vvas_tile_composition_validate_identity_locked (coordinator,
-      &output_lease->identity, &slot);
-  if (result != GST_VVAS_TILE_COMPOSITION_RESULT_OK)
-    goto done;
-  if (slot->state == GST_VVAS_TILE_COMPOSITION_SLOT_ABORTING) {
-    result = slot->abort_reason == GST_VVAS_TILE_COMPOSITION_ABORT_FLUSHING ?
-        GST_VVAS_TILE_COMPOSITION_RESULT_FLUSHING :
-        GST_VVAS_TILE_COMPOSITION_RESULT_ABORTED;
-    goto done;
-  }
-  if (slot->state != GST_VVAS_TILE_COMPOSITION_SLOT_PROCESSING) {
-    coordinator->stats.duplicate_callbacks++;
-    result = GST_VVAS_TILE_COMPOSITION_RESULT_DUPLICATE;
-    goto done;
-  }
-  if (slot->epoch <= coordinator->last_published_epoch) {
-    gst_vvas_tile_composition_abort_slot_locked (coordinator, slot,
-        GST_VVAS_TILE_COMPOSITION_ABORT_INVALID_SET);
-    result = GST_VVAS_TILE_COMPOSITION_RESULT_INVALID;
-    goto done;
-  }
-
-  gst_vvas_tile_composition_slot_transition (coordinator, slot,
-      GST_VVAS_TILE_COMPOSITION_SLOT_DOWNSTREAM);
-  coordinator->last_published_epoch = slot->epoch;
-  coordinator->stats.last_published_epoch = slot->epoch;
-  coordinator->stats.epochs_published++;
-  result = GST_VVAS_TILE_COMPOSITION_RESULT_OK;
-
-done:
-  g_mutex_unlock (&coordinator->lock);
-  return result;
-}
-
-GstVvasTileCompositionResult
     gst_vvas_tile_composition_coordinator_mark_output_returned
     (GstVvasTileCompositionCoordinator * coordinator,
     const GstVvasTileCompositionIdentity * identity)
@@ -1045,8 +1025,7 @@ GstVvasTileCompositionResult
       &slot);
   if (result != GST_VVAS_TILE_COMPOSITION_RESULT_OK)
     goto done;
-  if (slot->state != GST_VVAS_TILE_COMPOSITION_SLOT_PROCESSING &&
-      slot->state != GST_VVAS_TILE_COMPOSITION_SLOT_DOWNSTREAM &&
+  if (slot->state != GST_VVAS_TILE_COMPOSITION_SLOT_DOWNSTREAM &&
       slot->state != GST_VVAS_TILE_COMPOSITION_SLOT_ABORTING &&
       slot->state != GST_VVAS_TILE_COMPOSITION_SLOT_RETIRING) {
     result = GST_VVAS_TILE_COMPOSITION_RESULT_INVALID;
@@ -1059,13 +1038,9 @@ GstVvasTileCompositionResult
   }
 
   slot->output_returned = TRUE;
-  if (slot->state == GST_VVAS_TILE_COMPOSITION_SLOT_PROCESSING) {
-    gst_vvas_tile_composition_abort_slot_locked (coordinator, slot,
-        GST_VVAS_TILE_COMPOSITION_ABORT_PROCESSING_FAILED);
-  } else if (slot->state == GST_VVAS_TILE_COMPOSITION_SLOT_DOWNSTREAM) {
+  if (slot->state == GST_VVAS_TILE_COMPOSITION_SLOT_DOWNSTREAM)
     gst_vvas_tile_composition_slot_transition (coordinator, slot,
         GST_VVAS_TILE_COMPOSITION_SLOT_RETIRING);
-  }
   drop_epoch_ref =
       gst_vvas_tile_composition_try_free_slot_locked (coordinator, slot,
       &unreserve_identity, &unreserve_needed);
@@ -1151,7 +1126,7 @@ void gst_vvas_tile_composition_coordinator_set_tile_flushing
   guint i;
 
   g_return_if_fail (coordinator != NULL);
-  g_return_if_fail (tile_id < GST_VVAS_TILE_COMPOSITION_TILE_COUNT);
+  g_return_if_fail (tile_id < coordinator->n_tiles);
   tile_mask = 1U << tile_id;
   unreserve_identities =
       g_new0 (GstVvasTileCompositionIdentity, coordinator->max_slots);
@@ -1197,7 +1172,7 @@ void gst_vvas_tile_composition_coordinator_set_pool_flushing
   guint tile_mask;
 
   g_return_if_fail (coordinator != NULL);
-  g_return_if_fail (tile_id < GST_VVAS_TILE_COMPOSITION_TILE_COUNT);
+  g_return_if_fail (tile_id < coordinator->n_tiles);
   tile_mask = 1U << tile_id;
 
   g_mutex_lock (&coordinator->lock);
@@ -1206,6 +1181,30 @@ void gst_vvas_tile_composition_coordinator_set_pool_flushing
   else
     coordinator->pool_flushing_mask &= ~tile_mask;
   g_cond_broadcast (&coordinator->condition);
+  g_mutex_unlock (&coordinator->lock);
+}
+
+void gst_vvas_tile_composition_coordinator_set_startup_probe_buffers
+    (GstVvasTileCompositionCoordinator * coordinator, guint count)
+{
+  g_return_if_fail (coordinator != NULL);
+
+  g_mutex_lock (&coordinator->lock);
+  coordinator->startup_probe_buffers = count;
+  g_mutex_unlock (&coordinator->lock);
+}
+
+void gst_vvas_tile_composition_coordinator_begin_tile_startup
+    (GstVvasTileCompositionCoordinator * coordinator, guint tile_id)
+{
+  g_return_if_fail (coordinator != NULL);
+  g_return_if_fail (tile_id < coordinator->n_tiles);
+
+  g_mutex_lock (&coordinator->lock);
+  coordinator->tile_startup_generation[tile_id]++;
+  coordinator->tile_started_mask &= ~(1U << tile_id);
+  coordinator->tile_probe_allowance[tile_id] =
+      coordinator->startup_probe_buffers;
   g_mutex_unlock (&coordinator->lock);
 }
 
@@ -1307,6 +1306,35 @@ void gst_vvas_tile_composition_coordinator_get_stats
   g_mutex_unlock (&coordinator->lock);
 }
 
+/* A producer that imports DMA-BUFs may acquire one tile buffer while its own
+ * pool starts, only to validate the import, and release it unwritten. Aborting
+ * that epoch would also discard the frames other tiles already wrote into it,
+ * while the probing tile loses nothing, so the tiles would stay one epoch apart
+ * until end of stream. Such a release is recognised only for a lease issued
+ * since the tile last started, while the tile has delivered no frame since that
+ * start, holds no other lease, and its epoch is still being written outside any
+ * flush or stop; every other unconsumed release is a lost frame. */
+static gboolean
+    gst_vvas_tile_composition_is_startup_probe_locked
+    (GstVvasTileCompositionCoordinator * coordinator,
+    GstVvasTileCompositionSlot * slot, GstVvasTileCompositionLease * lease)
+{
+  guint tile_id = lease->identity.tile_id;
+  guint tile_mask = 1U << tile_id;
+
+  return coordinator->tile_probe_allowance[tile_id] > 0 &&
+      lease->startup_generation ==
+      coordinator->tile_startup_generation[tile_id] &&
+      !(coordinator->tile_started_mask & tile_mask) &&
+      coordinator->tile_outstanding[tile_id] == 1 &&
+      slot->state == GST_VVAS_TILE_COMPOSITION_SLOT_WRITING &&
+      !(slot->ready_mask & tile_mask) &&
+      !(slot->cancelled_mask & tile_mask) &&
+      !coordinator->flushing && !coordinator->stopping &&
+      !(coordinator->tile_flushing_mask & tile_mask) &&
+      !(coordinator->pool_flushing_mask & tile_mask);
+}
+
 static void
 gst_vvas_tile_composition_lease_free (GstVvasTileCompositionLease * lease)
 {
@@ -1316,18 +1344,31 @@ gst_vvas_tile_composition_lease_free (GstVvasTileCompositionLease * lease)
   GstVvasTileCompositionResult result;
   gboolean drop_epoch_ref = FALSE;
   gboolean unreserve_needed = FALSE;
+  gboolean seat_returned = FALSE;
   guint tile_mask = 0;
+  guint tile_id = lease->identity.tile_id;
 
   g_mutex_lock (&coordinator->lock);
   result = gst_vvas_tile_composition_validate_identity_locked (coordinator,
       &lease->identity, &slot);
   if (result == GST_VVAS_TILE_COMPOSITION_RESULT_OK) {
     if (lease->identity.role == GST_VVAS_TILE_COMPOSITION_LEASE_TILE) {
-      tile_mask = 1U << lease->identity.tile_id;
+      tile_mask = 1U << tile_id;
       if (!(slot->consumed_mask & tile_mask)) {
-        slot->cancelled_mask |= tile_mask;
-        gst_vvas_tile_composition_abort_slot_locked (coordinator, slot,
-            GST_VVAS_TILE_COMPOSITION_ABORT_LEASE_DROPPED);
+        if (gst_vvas_tile_composition_is_startup_probe_locked (coordinator,
+                slot, lease)) {
+          slot->issued_mask &= ~tile_mask;
+          coordinator->tile_probe_allowance[tile_id]--;
+          coordinator->stats.startup_probe_returns++;
+          seat_returned = TRUE;
+          GST_INFO ("tile=%u returned an unused buffer while starting; "
+              "slot=%u epoch=%" G_GUINT64_FORMAT " stays open for it",
+              tile_id, slot->slot_id, slot->epoch);
+        } else {
+          slot->cancelled_mask |= tile_mask;
+          gst_vvas_tile_composition_abort_slot_locked (coordinator, slot,
+              GST_VVAS_TILE_COMPOSITION_ABORT_LEASE_DROPPED);
+        }
       }
       if (slot->active_tile_leases)
         slot->active_tile_leases--;
@@ -1337,15 +1378,9 @@ gst_vvas_tile_composition_lease_free (GstVvasTileCompositionLease * lease)
     } else {
       if (!slot->output_returned)
         slot->output_returned = TRUE;
-      if (slot->state == GST_VVAS_TILE_COMPOSITION_SLOT_PROCESSING) {
-        GST_ERROR ("output lease released before processing completed "
-            "slot=%u epoch=%" G_GUINT64_FORMAT, slot->slot_id, slot->epoch);
-        gst_vvas_tile_composition_abort_slot_locked (coordinator, slot,
-            GST_VVAS_TILE_COMPOSITION_ABORT_PROCESSING_FAILED);
-      } else if (slot->state == GST_VVAS_TILE_COMPOSITION_SLOT_DOWNSTREAM) {
+      if (slot->state == GST_VVAS_TILE_COMPOSITION_SLOT_DOWNSTREAM)
         gst_vvas_tile_composition_slot_transition (coordinator, slot,
             GST_VVAS_TILE_COMPOSITION_SLOT_RETIRING);
-      }
 
       if (slot->active_output_leases)
         slot->active_output_leases--;
@@ -1353,10 +1388,26 @@ gst_vvas_tile_composition_lease_free (GstVvasTileCompositionLease * lease)
         GST_ERROR ("output lease underflow slot=%u epoch=%" G_GUINT64_FORMAT,
             slot->slot_id, slot->epoch);
     }
-    drop_epoch_ref =
-        gst_vvas_tile_composition_try_free_slot_locked (coordinator, slot,
-        &unreserve_identity, &unreserve_needed);
+    /* An epoch that only start-up probes ever joined has no tile left to
+     * wait for; free it here because only ABORTING and RETIRING slots are
+     * reclaimed by the generic path. */
+    if (seat_returned && !slot->issued_mask && !slot->active_tile_leases &&
+        !slot->active_output_leases && !slot->reservation_in_flight)
+      drop_epoch_ref =
+          gst_vvas_tile_composition_reset_slot_locked (coordinator, slot,
+          &unreserve_identity, &unreserve_needed);
+    else
+      drop_epoch_ref =
+          gst_vvas_tile_composition_try_free_slot_locked (coordinator, slot,
+          &unreserve_identity, &unreserve_needed);
     g_cond_broadcast (&coordinator->condition);
+  }
+  if (lease->identity.role == GST_VVAS_TILE_COMPOSITION_LEASE_TILE &&
+      tile_id < coordinator->n_tiles) {
+    if (coordinator->tile_outstanding[tile_id])
+      coordinator->tile_outstanding[tile_id]--;
+    else
+      GST_ERROR ("tile=%u outstanding lease underflow", tile_id);
   }
   g_mutex_unlock (&coordinator->lock);
 
@@ -1386,10 +1437,12 @@ gst_vvas_tile_composition_coordinator_free (GstVvasTileCompositionCoordinator *
 
   GST_INFO ("destroy coordinator opened=%" G_GUINT64_FORMAT
       " ready=%" G_GUINT64_FORMAT " published=%" G_GUINT64_FORMAT
-      " aborted=%" G_GUINT64_FORMAT " stale=%" G_GUINT64_FORMAT,
+      " aborted=%" G_GUINT64_FORMAT " stale=%" G_GUINT64_FORMAT
+      " startup-probe-returns=%" G_GUINT64_FORMAT,
       coordinator->stats.epochs_opened, coordinator->stats.epochs_ready,
       coordinator->stats.epochs_published, coordinator->stats.epochs_aborted,
-      coordinator->stats.stale_callbacks);
+      coordinator->stats.stale_callbacks,
+      coordinator->stats.startup_probe_returns);
 
   if (coordinator->storage_notify)
     coordinator->storage_notify (coordinator->storage_user_data);

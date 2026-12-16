@@ -29,18 +29,19 @@ typedef enum {
 } GstVvasXTileCompositorFrontResult;
 
 typedef gboolean (*GstVvasXTileCompositorPeekFrontFunc) (gpointer user_data,
-    guint tile_id,
+    guint index,
     GstVvasTileCompositionIdentity *identity);
 
 typedef gboolean (*GstVvasXTileCompositorPopFrontFunc) (
-    gpointer user_data, guint tile_id);
+    gpointer user_data, guint index);
 
 typedef GstVvasTileCompositionResult (*GstVvasXTileCompositorAbortFrontFunc) (
     gpointer user_data, const GstVvasTileCompositionIdentity *identity);
 
 typedef void (*GstVvasXTileCompositorMismatchFunc) (gpointer user_data,
+    guint n_tiles,
     const GstVvasTileCompositionIdentity
-        identities[GST_VVAS_TILE_COMPOSITION_TILE_COUNT]);
+        identities[GST_VVAS_TILE_COMPOSITION_MAX_TILES]);
 
 /**
  * gst_vvas_xtilecompositor_align_fronts:
@@ -49,6 +50,7 @@ typedef void (*GstVvasXTileCompositorMismatchFunc) (gpointer user_data,
  * @abort_front: invalidates the epoch before its fronts are removed
  * @report_mismatch: optional observer called before each drain iteration
  * @user_data: callback context
+ * @n_tiles: number of composed tiles; the callbacks take an index below it
  * @identities: receives the aligned identities only on ALIGNED
  *
  * Drains finite, monotonically increasing per-tile FIFO fronts. Each mismatch
@@ -64,8 +66,9 @@ GstVvasXTileCompositorFrontResult gst_vvas_xtilecompositor_align_fronts (
     GstVvasXTileCompositorAbortFrontFunc abort_front,
     GstVvasXTileCompositorMismatchFunc report_mismatch,
     gpointer user_data,
+    guint n_tiles,
     GstVvasTileCompositionIdentity
-        identities[GST_VVAS_TILE_COMPOSITION_TILE_COUNT]);
+        identities[GST_VVAS_TILE_COMPOSITION_MAX_TILES]);
 
 G_END_DECLS
 #endif

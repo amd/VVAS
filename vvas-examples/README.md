@@ -8,24 +8,26 @@ AMD embedded platforms using VVAS GStreamer plugins.
 1. **Board setup** — VVAS tarball installed, FPGA bitstream programmed,
    environment variables set.
 
-2. **Models** — Copy models to `/dev/shm/models/` on the board. Each model
-   directory should contain:
+2. **Models** — The INT8 configs (`resnet50_int8_*`, `yoloxm_int8_*`) use the
+   models preinstalled under `/etc/vai/models/`. For other configs, edit the
+   inference JSON as needed for your setup, with the model directory structured
+   as follows:
    ```
-   /dev/shm/models/resnet50/
-   ├── ResNet50.onnx              # ONNX model (for ONNXRT backend)
-   ├── ResNet50/                   # Compiled model (for VART backend)
-   │   └── vaiml_par_0/
-   └── vitisai_config.json         # VitisAI EP configuration
+   <path-to-your-model>/resnet50/
+   ├── ResNet50.onnx              # ONNX model (ONNXRT backend)
+   ├── vitisai_config.json        # VitisAI EP configuration (ONNXRT backend)
+   └── ResNet50/                  # Compiled model cache (cache-key)
+       └── ResNet50.rai           # Compiled model (VART backend: vart-model-path)
    ```
 
 3. **Input video** — A raw NV12 file for pipeline testing.
 
 ## Quick Start
 
-Run classification on synthetic video — no input file needed:
+Run ResNet50 classification on a raw NV12 file:
 ```bash
 cd /etc/vvas/examples
-./01_quickstart.sh
+./01_classify_resnet50_int8.sh <INPUT_FILE.NV12> <WIDTH> <HEIGHT>
 ```
 
 ## Example Scripts
@@ -34,29 +36,35 @@ All scripts are installed to `/etc/vvas/examples/` on the board.
 
 | Script | Description | Input |
 |--------|-------------|-------|
-| `01_quickstart.sh` | ResNet50 classification with overlay output (ONNXRT). | NV12 file |
-| `02_classify_resnet50.sh` | ResNet50 classification with overlay output. | NV12 file |
-| `03_detect_yolov5n.sh` | YOLOv5n object detection with bounding boxes. | NV12 file |
-| `04_cascaded_pipeline.sh` | Detection (YOLOv5n) → Classification (ResNet50) chain. | NV12 file |
-| `05_external_preprocessing.sh` | External preprocessing using `vvas_xabrscaler` with `vvas_xmetaaffixer` for overlay on original resolution. | NV12 file |
+| `01_classify_resnet50_int8.sh` | ResNet50 INT8 classification with overlay output (ONNXRT). | NV12 file |
+| `02_detect_yoloxm_int8.sh` | YOLOX-m INT8 object detection with bounding boxes (VART). | NV12 file |
+| `camera/camera_run_resnet50.sh` | One to six MIPI cameras, ResNet50, tiled DisplayPort output. Run `camera/camera_init.sh` first. Init and run require explicit sensor IDs; see `camera/README.md`. | MIPI cameras |
+| `camera/camera_run_yoloxm.sh` | One to six MIPI cameras, YOLOX-m, tiled DisplayPort output. Run `camera/camera_init.sh` first. Init and run require explicit sensor IDs; see `camera/README.md`. | MIPI cameras |
+
+The cascaded and external-preprocessing patterns below have no dedicated
+script; build them from the pipeline patterns and configs in this file.
 
 ### Usage
 
-Scripts that require input take 3 arguments:
+Camera initialization requires `--sensor TYPE:ID[,ID...]`.
+`camera_run_yoloxm.sh` and `camera_run_resnet50.sh` require
+`--sensor ID[,ID...]`; see the [camera examples](scripts/camera/README.md).
+
+File-input scripts take three arguments:
 ```bash
 ./<script>.sh <INPUT_FILE.NV12> <WIDTH> <HEIGHT>
 ```
 
 Example:
 ```bash
-./02_classify_resnet50.sh /dev/shm/test_1920x1080.nv12 1920 1080
+./02_detect_yoloxm_int8.sh /dev/shm/test_1920x1080.nv12 1920 1080
 ```
 
-Output files are written to `/tmp/output/`.
+File-input scripts write output files to `/tmp/output/`.
 
 ### common.sh
 
-All scripts source `common.sh` which defines shared variables:
+The file-input scripts source `common.sh` which defines shared variables:
 
 | Variable | Value |
 |----------|-------|
@@ -73,14 +81,14 @@ each script individually.
 
 Each script uses a default config file. To switch between ONNXRT and VART
 backends, edit the `config-file` path in the script or copy the script and
-change the config. For example, to run classification with VART instead of
+change the config. For example, to run INT8 classification with VART instead of
 ONNXRT, change:
 ```
-config-file=$INFER_DIR/resnet50_onnxrt.json
+config-file=$INFER_DIR/resnet50_int8_onnxrt_intppe.json
 ```
 to:
 ```
-config-file=$INFER_DIR/resnet50_vart.json
+config-file=$INFER_DIR/resnet50_int8_vart_zerocopy_intppe.json
 ```
 
 ## Configuration Files
@@ -103,6 +111,33 @@ All configs are installed to `/etc/vvas/configs/` on the board.
 | `resnet18_vart.json` | VART | Internal | `libvvascore_postprocess_resnet18` |
 | `resnet18_onnxrt_extppe.json` | ONNXRT VitisAI EP | External | `libvvascore_postprocess_resnet18` |
 
+#### Classification (ResNet50 INT8, models in `/etc/vai/models/`)
+
+| Config | Backend | Preprocessing | Postprocess |
+|--------|---------|---------------|-------------|
+| `resnet50_int8_onnxrt_intppe.json` | ONNXRT VitisAI EP | Internal | `libvvascore_postprocess_resnet50` |
+| `resnet50_int8_onnxrt_extppe.json` | ONNXRT VitisAI EP | External | `libvvascore_postprocess_resnet50` |
+| `resnet50_int8_vart_zerocopy_intppe.json` | VART | Internal | `libvvascore_postprocess_resnet50` |
+| `resnet50_int8_vart_extppe.json` | VART | External | `libvvascore_postprocess_resnet50` |
+| `resnet50_int8_vart_zerocopy_extppe.json` | VART | External | `libvvascore_postprocess_resnet50` |
+| `resnet50_int8_vart_extppe_column{0,4,8,12}.json` | VART | External | `libvvascore_postprocess_resnet50` (fixed AIE start column, for multi-instance spatial sharing) |
+| `resnet50_int8_l2.json` | VART | Internal | `libvvascore_postprocess_resnet50` (cascaded L2) |
+
+#### Detection (YOLOX-m INT8, models in `/etc/vai/models/`)
+
+| Config | Backend | Preprocessing | Postprocess |
+|--------|---------|---------------|-------------|
+| `yoloxm_int8_onnxrt_intppe.json` | ONNXRT VitisAI EP | Internal | `libvvascore_postprocess_yolo` |
+| `yoloxm_int8_vart_zerocopy.json` | VART | Internal | `libvvascore_postprocess_yolo` |
+| `yoloxm_int8_vart_extppe.json` | VART | External | `libvvascore_postprocess_yolo` |
+| `yoloxm_int8_vart_extppe_column{0,4,8,12}.json` | VART | External | `libvvascore_postprocess_yolo` (fixed AIE start column) |
+
+#### Segmentation
+
+| Config | Backend | Preprocessing | Postprocess |
+|--------|---------|---------------|-------------|
+| `segmentation_onnxrt_intppe.json` | ONNXRT VitisAI EP | Internal | `libvvascore_postprocess_vart` (SOFTMAXSEG) |
+
 #### Detection (YOLOv5n)
 
 | Config | Backend | Postprocess |
@@ -117,6 +152,7 @@ All configs are installed to `/etc/vvas/configs/` on the board.
 | Config | Description |
 |--------|-------------|
 | `metaconvert_config.json` | Controls overlay rendering — label colors per cascade level |
+| `metaconvert_segmentation.json` | Segmentation mask rendering with per-class colors |
 
 ## Pipeline Patterns
 
@@ -195,7 +231,7 @@ Refer to the VVAS documentation for detailed configuration descriptions and adva
 
 | Field | Description |
 |-------|-------------|
-| `vart-model-path` | Path to compiled VART model directory |
+| `vart-model-path` | Path to the compiled model (`.rai` file) |
 
 ### postprocess-config
 
@@ -209,21 +245,26 @@ Refer to the VVAS documentation for detailed configuration descriptions and adva
 | Field | Description | Default |
 |-------|-------------|---------|
 | `topk` | Number of top predictions | 1 |
-| `label-file-path` | Path to class labels file | `/etc/vvas/configs/infer/imagenet-classes-1000.txt` |
+| `label-file-path` | Path to class labels file (required) | none |
 
 #### YOLOv5 postprocess (`libvvascore_postprocess_yolo`)
 
 | Field | Description | Default |
 |-------|-------------|---------|
+| `preset` | Model family: `yolov5`, `yolov7`, `yolov8`, `yolov9`, `yolov11`, `yolov12`, `yolox` | none |
 | `conf_thresh` | Confidence threshold | 0.25 |
-| `iou_thresh` | IoU threshold for NMS | 0.5 |
-| `preds_per_location` | Predictions per anchor (4+1+num_classes) | 85 |
+| `iou_thresh` | IoU threshold for NMS | 0.45 |
+| `preds_per_location` | Predictions (anchors) per grid location | 1 (3 for the `yolov5`/`yolov7` presets) |
+| `class_label_file` | Path to class labels file | built-in COCO labels |
+
+See `vvas-gst-plugins/sys/infer/vvas_postprocess_models/README.md` for all fields.
 
 ## Standard Paths on Board
 
 | What | Path |
 |------|------|
-| Models | `/dev/shm/models/<model_name>/` |
+| Preinstalled models | `/etc/vai/models/<model_name>/` |
+| User models | `/dev/shm/models/<model_name>/` |
 | FPGA bitstream | `/run/media/mmcblk0p1/x_plus_ml.xclbin` |
 | Inference configs | `/etc/vvas/configs/infer/` |
 | Metaconvert config | `/etc/vvas/configs/metaconvert/metaconvert_config.json` |

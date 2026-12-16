@@ -56,11 +56,15 @@ mipi_camera_infer_configs = [
     'configs/infer/yoloxm_int8_vart_extppe_column4.json',
     'configs/infer/yoloxm_int8_vart_extppe_column8.json',
     'configs/infer/yoloxm_int8_vart_extppe_column12.json',
+    'configs/infer/yoloxm_int8_vart_extppe_column16.json',
+    'configs/infer/yoloxm_int8_vart_extppe_column20.json',
     'configs/infer/resnet50_int8_vart_extppe.json',
     'configs/infer/resnet50_int8_vart_extppe_column0.json',
     'configs/infer/resnet50_int8_vart_extppe_column4.json',
     'configs/infer/resnet50_int8_vart_extppe_column8.json',
     'configs/infer/resnet50_int8_vart_extppe_column12.json',
+    'configs/infer/resnet50_int8_vart_extppe_column16.json',
+    'configs/infer/resnet50_int8_vart_extppe_column20.json',
 ]
 
 if get_option('mipi-camera')
@@ -90,10 +94,11 @@ install_data(example_scripts,
 if get_option('mipi-camera')
     camera_scripts_install_dir = join_paths(scripts_install_dir, 'camera')
     camera_scripts = [
-        'scripts/camera/camera_init_4cam.sh',
+        'scripts/camera/camera_init.sh',
         'scripts/camera/compute_preprocess_params.sh',
-        'scripts/camera/run_4cam_yoloxm_4kdp.sh',
-        'scripts/camera/run_4cam_resnet50_4kdp.sh',
+        'scripts/camera/camera_run_yoloxm.sh',
+        'scripts/camera/camera_run_resnet50.sh',
+        'scripts/camera/camera_run_yoloxm_encode.sh',
     ]
 
     install_data(camera_scripts,

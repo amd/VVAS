@@ -16,10 +16,16 @@
  */
 
 #include <gst/vvas/gstvvascoreutils.h>
+#include <vvas_core/vvas_device.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <string.h>
 #include <unistd.h>
 
+static const gchar IMAGE_PROCESSING_CONFIG_PATH[] =
+    "/run/media/mmcblk0p1/image_processing.cfg";
+static const gchar IMAGE_PROCESSING_XCLBIN_PATH[] =
+    "/run/media/mmcblk0p1/x_plus_ml.xclbin";
 
 typedef struct
 {
@@ -28,8 +34,81 @@ typedef struct
   GstVideoFrame *vframe;
 } VvasGstUserData;
 
+void
+gst_vvas_get_mem_bank_defaults (GstObject *object, GstDebugCategory *category,
+    const gchar *xclbin_location, GstVvasMemBankDefaults *defaults)
+{
+  gchar *contents;
+  gchar **lines, **line;
+  gboolean in_mem_bank_section = FALSE;
+
+  g_return_if_fail (defaults != NULL);
+  defaults->in_mem_bank = DEFAULT_MEM_BANK;
+  defaults->out_mem_bank = DEFAULT_MEM_BANK;
+
+  /* The board config describes the XCLBIN packaged alongside it. */
+  if (g_strcmp0 (xclbin_location, IMAGE_PROCESSING_XCLBIN_PATH) != 0)
+    return;
+
+  if (!g_file_get_contents (IMAGE_PROCESSING_CONFIG_PATH, &contents, NULL,
+          NULL)) {
+    GST_CAT_DEBUG_OBJECT (category, object,
+        "Could not open %s for PPE memory bank defaults",
+        IMAGE_PROCESSING_CONFIG_PATH);
+    return;
+  }
+
+  lines = g_strsplit (contents, "\n", -1);
+  g_free (contents);
+  for (line = lines; *line; ++line) {
+    gchar *comment = strchr (*line, '#');
+    gchar *entry, *separator, *end;
+    const gchar *value;
+    gint *mem_bank;
+    gint64 bank;
+
+    if (comment)
+      *comment = '\0';
+    entry = g_strstrip (*line);
+    if (*entry == '[') {
+      if (in_mem_bank_section)
+        break;
+      in_mem_bank_section = strcmp (entry, "[mem-bank]") == 0;
+      continue;
+    }
+    if (!in_mem_bank_section)
+      continue;
+
+    separator = strchr (entry, ':');
+    if (!separator)
+      continue;
+    *separator = '\0';
+    g_strchomp (entry);
+
+    if (strcmp (entry, "in-mem-bank") == 0)
+      mem_bank = &defaults->in_mem_bank;
+    else if (strcmp (entry, "out-mem-bank") == 0)
+      mem_bank = &defaults->out_mem_bank;
+    else
+      continue;
+
+    value = g_strchug (separator + 1);
+    bank = g_ascii_strtoll (value, &end, 10);
+    if (end == value || *end != '\0' || bank < 0 || bank > G_MAXINT8) {
+      GST_CAT_WARNING_OBJECT (category, object,
+          "Invalid %s value '%s' in %s (expected an integer from 0 to %d)",
+          entry, value, IMAGE_PROCESSING_CONFIG_PATH, G_MAXINT8);
+      continue;
+    }
+
+    *mem_bank = (gint) bank;
+  }
+
+  g_strfreev (lines);
+}
+
 gboolean
-gst_vvas_buffer_make_dmabuf_memory_writable (GstBuffer **buf_p)
+gst_vvas_buffer_make_dmabuf_memory_writable (GstBuffer ** buf_p)
 {
   GstAllocator *allocator = NULL;
   GstBuffer *buf;
@@ -153,7 +232,7 @@ copy_tensors_list (void *data, void *udata)
 }
 
 static bool
-prediction_node_assign (const VvasTreeNode *node, void *data)
+prediction_node_assign (const VvasTreeNode * node, void *data)
 {
   VvasInferPrediction *dmeta = NULL;
   if (NULL == node) {
@@ -216,7 +295,7 @@ prediction_node_copy (const void *infer, void *data)
 }
 
 VvasInferPrediction *
-vvas_infer_from_gstinfer (GstInferencePrediction *pred)
+vvas_infer_from_gstinfer (GstInferencePrediction * pred)
 {
   VvasTreeNode *node = NULL;
 
@@ -236,7 +315,7 @@ vvas_infer_from_gstinfer (GstInferencePrediction *pred)
 }
 
 static bool
-gst_prediction_node_assign (const VvasTreeNode *node, void *data)
+gst_prediction_node_assign (const VvasTreeNode * node, void *data)
 {
   GstInferencePrediction *dmeta = NULL;
   if (NULL == node) {
@@ -304,7 +383,7 @@ vvas_prediction_node_to_gst (const void *pred, void *data)
 }
 
 GstInferencePrediction *
-gstinfer_from_vvas_infer (VvasInferPrediction *pred)
+gstinfer_from_vvas_infer (VvasInferPrediction * pred)
 {
   VvasTreeNode *node = NULL;
 
@@ -320,7 +399,7 @@ gstinfer_from_vvas_infer (VvasInferPrediction *pred)
 }
 
 GstInferencePrediction *
-gst_infer_node_from_vvas_infer (VvasInferPrediction *vinfer)
+gst_infer_node_from_vvas_infer (VvasInferPrediction * vinfer)
 {
   GstInferencePrediction *self = NULL;
 
@@ -368,7 +447,7 @@ gst_infer_node_from_vvas_infer (VvasInferPrediction *vinfer)
 }
 
 static void
-vvas_inferprediction_get_childnodes (VvasTreeNode *node, void *data)
+vvas_inferprediction_get_childnodes (VvasTreeNode * node, void *data)
 {
   VvasList **children = (VvasList **) data;
   VvasInferPrediction *prediction;
@@ -383,7 +462,7 @@ vvas_inferprediction_get_childnodes (VvasTreeNode *node, void *data)
 }
 
 VvasList *
-vvas_inferprediction_get_nodes (VvasInferPrediction *self)
+vvas_inferprediction_get_nodes (VvasInferPrediction * self)
 {
   VvasList *children = NULL;
 
@@ -529,8 +608,8 @@ gst_coreutils_get_gst_fmt_from_vvas (VvasVideoFormat format)
 }
 
 VvasMemory *
-vvas_memory_from_gstbuffer (VvasContext *vvas_ctx, uint8_t mbank_idx,
-    GstBuffer *buf)
+vvas_memory_from_gstbuffer (VvasContext * vvas_ctx, uint8_t mbank_idx,
+    GstBuffer * buf)
 {
   VvasMemoryPrivate *priv = NULL;
   GstMemory *mem = NULL;
@@ -661,14 +740,14 @@ error:
 }
 
 VvasVideoFrame *
-vvas_videoframe_from_gstbuffer (VvasContext *vvas_ctx, int8_t mbank_idx,
-    GstBuffer *buf, GstVideoInfo *gst_vinfo, GstMapFlags flags)
+vvas_videoframe_from_gstbuffer (VvasContext * vvas_ctx, int8_t mbank_idx,
+    GstBuffer * buf, GstVideoInfo * gst_vinfo, GstMapFlags flags)
 {
   VvasVideoFramePriv *priv = NULL;
   GstMemory *mem = NULL;
   VvasVideoInfo vinfo = { 0, };
   VvasReturnType vret;
-  uint8_t pidx;
+  guint pidx;
   void *usr_meta;
   gboolean free_mem = TRUE;
   GstVideoMeta *vmeta;
@@ -741,9 +820,7 @@ vvas_videoframe_from_gstbuffer (VvasContext *vvas_ctx, int8_t mbank_idx,
         goto error;
       }
       priv->mbank_idx = actual_mbank;
-      priv->boh =
-          vvas_xrt_create_sub_bo (gst_vvas_allocator_get_bo (mem), priv->size,
-          0);
+      priv->boh = vvas_xrt_ref_bo (gst_vvas_allocator_get_bo (mem));
     }
 #ifndef XLNX_PCIe_PLATFORM
     else if (gst_is_dmabuf_memory (mem)) {
@@ -853,15 +930,15 @@ error:
 }
 
 VvasVideoFrame *
-vvas_videoframe_from_gstbuffer_with_vvas_video_format (VvasContext *vvas_ctx,
-    int8_t mbank_idx, GstBuffer *buf, GstVideoInfo *gst_vinfo,
+vvas_videoframe_from_gstbuffer_with_vvas_video_format (VvasContext * vvas_ctx,
+    int8_t mbank_idx, GstBuffer * buf, GstVideoInfo * gst_vinfo,
     VvasVideoFormat video_fmt, GstMapFlags flags)
 {
   VvasVideoFramePriv *priv = NULL;
   GstMemory *mem = NULL;
   VvasVideoInfo vinfo = { 0, };
   VvasReturnType vret;
-  uint8_t pidx;
+  guint pidx;
   void *usr_meta;
   gboolean free_mem = TRUE;
   GstVideoMeta *vmeta;
@@ -939,9 +1016,7 @@ vvas_videoframe_from_gstbuffer_with_vvas_video_format (VvasContext *vvas_ctx,
         goto error;
       }
       priv->mbank_idx = actual_mbank;
-      priv->boh =
-          vvas_xrt_create_sub_bo (gst_vvas_allocator_get_bo (mem), priv->size,
-          0);
+      priv->boh = vvas_xrt_ref_bo (gst_vvas_allocator_get_bo (mem));
     }
 #ifndef XLNX_PCIe_PLATFORM
     else if (gst_is_dmabuf_memory (mem)) {
@@ -1081,8 +1156,8 @@ vvas_image_process_align (uint32_t stride_in, uint16_t alignment)
  *          If rect->frame is valid it checks aligned value against the frame boundary.
  */
 gboolean
-vvas_image_process_align_rect_params (const VvasImageProcessAlignReq *align_req,
-    VvasVideoFormat video_format, VvasImageProcessFrameRect *rect)
+vvas_image_process_align_rect_params (const VvasImageProcessAlignReq *
+    align_req, VvasVideoFormat video_format, VvasImageProcessFrameRect * rect)
 {
   uint32_t x_aligned, y_aligned, width_aligned, height_aligned;
 
@@ -1181,8 +1256,8 @@ typedef enum
  *  @brief  Shared helper for vvas_image_process_get_gstcaps_input /_output.
  */
 static GstCaps *
-build_gstcaps (const VvasImageProcessCapabilities *caps,
-    const VvasVideoFormat *fmts, uint8_t n_fmts)
+build_gstcaps (const VvasImageProcessCapabilities * caps,
+    const VvasVideoFormat * fmts, uint8_t n_fmts)
 {
   GstCaps *gstcaps;
   GstStructure *st;
@@ -1252,8 +1327,8 @@ build_gstcaps (const VvasImageProcessCapabilities *caps,
  *          returns the equivalent GstCaps.
  */
 static GstCaps *
-build_superset_caps (const VvasImageProcessLibraryCapabilities *libs_caps,
-    VvasImageProcessCapabilities *lib_caps, VvasImageProcessCapsDirection dir)
+build_superset_caps (const VvasImageProcessLibraryCapabilities * libs_caps,
+    VvasImageProcessCapabilities * lib_caps, VvasImageProcessCapsDirection dir)
 {
   VvasImageProcessCapabilities caps = { 0 };
   GstCaps *superset_caps = NULL;
@@ -1350,7 +1425,7 @@ build_superset_caps (const VvasImageProcessLibraryCapabilities *libs_caps,
  *  @fn GstCaps * vvas_image_process_get_gstcaps_input (const VvasImageProcessCapabilities *caps)
  */
 GstCaps *
-vvas_image_process_get_gstcaps_input (const VvasImageProcessCapabilities *caps)
+vvas_image_process_get_gstcaps_input (const VvasImageProcessCapabilities * caps)
 {
   if (!caps) {
     return NULL;
@@ -1362,7 +1437,8 @@ vvas_image_process_get_gstcaps_input (const VvasImageProcessCapabilities *caps)
  *  @fn GstCaps * vvas_image_process_get_gstcaps_output (const VvasImageProcessCapabilities *caps)
  */
 GstCaps *
-vvas_image_process_get_gstcaps_output (const VvasImageProcessCapabilities *caps)
+vvas_image_process_get_gstcaps_output (const VvasImageProcessCapabilities *
+    caps)
 {
   if (!caps) {
     return NULL;
@@ -1376,8 +1452,8 @@ vvas_image_process_get_gstcaps_output (const VvasImageProcessCapabilities *caps)
  */
 GstCaps *
 vvas_image_process_get_superset_caps_input (const
-    VvasImageProcessLibraryCapabilities *libs_caps,
-    VvasImageProcessCapabilities *lib_caps)
+    VvasImageProcessLibraryCapabilities * libs_caps,
+    VvasImageProcessCapabilities * lib_caps)
 {
   return build_superset_caps (libs_caps, lib_caps,
       VVAS_IMG_PROC_CAPS_DIR_INPUT);
@@ -1389,8 +1465,8 @@ vvas_image_process_get_superset_caps_input (const
  */
 GstCaps *
 vvas_image_process_get_superset_caps_output (const
-    VvasImageProcessLibraryCapabilities *libs_caps,
-    VvasImageProcessCapabilities *lib_caps)
+    VvasImageProcessLibraryCapabilities * libs_caps,
+    VvasImageProcessCapabilities * lib_caps)
 {
   return build_superset_caps (libs_caps, lib_caps,
       VVAS_IMG_PROC_CAPS_DIR_OUTPUT);

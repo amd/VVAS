@@ -568,7 +568,7 @@ vvas_buffer_alloc (VVASKernel *handle, VVASFrame *vvas_frame,
     gst_video_format_info_component (user_vinfo.finfo, plane_id, comp);
     plane_height = GST_VIDEO_FORMAT_INFO_SCALE_HEIGHT (user_vinfo.finfo,
         comp[0], GST_VIDEO_INFO_FIELD_HEIGHT (&user_vinfo));
-    plane_size = plane_height *
+    plane_size = (size_t)plane_height *
         GST_VIDEO_INFO_PLANE_STRIDE (&user_vinfo, plane_id);
 
     vvas_frame->size[plane_id] = plane_size;
@@ -2428,7 +2428,7 @@ vvas_xfilter_prepare_input_frame (GstVvas_XFilter *self, GstBuffer *inbuf,
           GST_VIDEO_FORMAT_INFO_SCALE_HEIGHT (self->priv->in_vinfo->finfo,
           comp[0], GST_VIDEO_INFO_FIELD_HEIGHT (self->priv->in_vinfo));
       plane_size =
-          plane_height * GST_VIDEO_INFO_PLANE_STRIDE (self->priv->in_vinfo,
+          (size_t)plane_height * GST_VIDEO_INFO_PLANE_STRIDE (self->priv->in_vinfo,
           plane_id);
       vvas_frame->size[plane_id] = plane_size;
       vvas_frame->bo[plane_id] =
@@ -2587,7 +2587,7 @@ vvas_xfilter_prepare_output_frame (GstVvas_XFilter *self, GstBuffer *outbuf,
         GST_VIDEO_FORMAT_INFO_SCALE_HEIGHT (self->priv->out_vinfo->finfo,
         comp[0], GST_VIDEO_INFO_FIELD_HEIGHT (self->priv->out_vinfo));
     plane_size =
-        plane_height * GST_VIDEO_INFO_PLANE_STRIDE (self->priv->out_vinfo,
+        (size_t)plane_height * GST_VIDEO_INFO_PLANE_STRIDE (self->priv->out_vinfo,
         plane_id);
     vvas_frame->size[plane_id] = plane_size;
     vvas_frame->bo[plane_id] =

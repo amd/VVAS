@@ -346,7 +346,7 @@ test_normal_epoch_lifecycle (void)
   g_assert_cmpint (gst_vvas_tile_composition_coordinator_mark_tile_ready (tiles
           [0], 0, GST_SECOND / 30), ==,
       GST_VVAS_TILE_COMPOSITION_RESULT_DUPLICATE);
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
       (coordinator, tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output), ==,
       GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   g_assert_nonnull (output);
@@ -354,8 +354,6 @@ test_normal_epoch_lifecycle (void)
   for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
     gst_vvas_tile_composition_lease_unref (tiles[i]);
 
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_complete_processing
-      (output), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   gst_vvas_tile_composition_lease_get_identity (output, &identity);
   g_assert_cmpint (gst_vvas_tile_composition_coordinator_mark_output_returned
       (coordinator, &identity), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
@@ -489,7 +487,7 @@ test_abort_epoch_ready_lifecycle (void)
   g_assert_cmpint (gst_vvas_tile_composition_coordinator_abort_epoch
       (coordinator, &identity, GST_VVAS_TILE_COMPOSITION_ABORT_EXPLICIT), ==,
       GST_VVAS_TILE_COMPOSITION_RESULT_OK);
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
       (coordinator, tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output), ==,
       GST_VVAS_TILE_COMPOSITION_RESULT_ABORTED);
   g_assert_null (output);
@@ -505,7 +503,7 @@ test_abort_epoch_ready_lifecycle (void)
 }
 
 static void
-test_abort_epoch_processing_lifecycle (void)
+publish_during_flush (gboolean tile_flush)
 {
   GstVvasTileCompositionCoordinator *coordinator;
   GstVvasTileCompositionLease *tiles[GST_VVAS_TILE_COMPOSITION_TILE_COUNT] =
@@ -518,37 +516,103 @@ test_abort_epoch_processing_lifecycle (void)
 
   coordinator = new_storage_coordinator (1, &gate);
   for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++) {
-    gst_vvas_tile_composition_coordinator_acquire_tile (coordinator, i, FALSE,
-        &tiles[i]);
-    gst_vvas_tile_composition_coordinator_mark_tile_ready (tiles[i], i,
-        GST_SECOND / 30);
+    g_assert_cmpint (gst_vvas_tile_composition_coordinator_acquire_tile
+        (coordinator, i, FALSE, &tiles[i]), ==,
+        GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+    g_assert_cmpint (gst_vvas_tile_composition_coordinator_mark_tile_ready
+        (tiles[i], i, GST_SECOND / 30), ==,
+        GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   }
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
-      (coordinator, tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output), ==,
-      GST_VVAS_TILE_COMPOSITION_RESULT_OK);
-  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
-    gst_vvas_tile_composition_lease_unref (tiles[i]);
-  gst_vvas_tile_composition_lease_get_identity (output, &identity);
+  gst_vvas_tile_composition_lease_get_identity (tiles[0], &identity);
 
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_abort_epoch
-      (coordinator, &identity,
-          GST_VVAS_TILE_COMPOSITION_ABORT_PROCESSING_FAILED), ==,
-      GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+  if (tile_flush)
+    gst_vvas_tile_composition_coordinator_set_tile_flushing (coordinator, 2,
+        TRUE);
+  else
+    gst_vvas_tile_composition_coordinator_set_flushing (coordinator, TRUE);
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
+      (coordinator, tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output), ==,
+      GST_VVAS_TILE_COMPOSITION_RESULT_FLUSHING);
+  g_assert_null (output);
   g_assert_true (gst_vvas_tile_composition_coordinator_get_slot_snapshot
       (coordinator, identity.slot_id, &snapshot));
   g_assert_cmpint (snapshot.state, ==, GST_VVAS_TILE_COMPOSITION_SLOT_ABORTING);
-  g_assert_true (snapshot.storage_reserved);
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_complete_processing
-      (output), ==, GST_VVAS_TILE_COMPOSITION_RESULT_ABORTED);
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_mark_output_returned
-      (coordinator, &identity), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
-  gst_vvas_tile_composition_lease_unref (output);
+  g_assert_cmpint (snapshot.abort_reason, ==,
+      GST_VVAS_TILE_COMPOSITION_ABORT_FLUSHING);
 
+  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    gst_vvas_tile_composition_lease_unref (tiles[i]);
   g_assert_true (gst_vvas_tile_composition_coordinator_get_slot_snapshot
       (coordinator, identity.slot_id, &snapshot));
   g_assert_cmpint (snapshot.state, ==, GST_VVAS_TILE_COMPOSITION_SLOT_FREE);
-  g_assert_false (snapshot.storage_reserved);
   g_assert_cmpuint (gate->unreserve_count, ==, 1);
+  if (tile_flush)
+    gst_vvas_tile_composition_coordinator_set_tile_flushing (coordinator, 2,
+        FALSE);
+  else
+    gst_vvas_tile_composition_coordinator_set_flushing (coordinator, FALSE);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
+static void
+test_flush_before_publish_returns_flushing (void)
+{
+  publish_during_flush (FALSE);
+}
+
+static void
+test_tile_flush_before_publish_returns_flushing (void)
+{
+  publish_during_flush (TRUE);
+}
+
+static void
+test_publish_without_consumer_retires (void)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *tiles[GST_VVAS_TILE_COMPOSITION_TILE_COUNT] =
+      { NULL };
+  GstVvasTileCompositionLease *output = NULL;
+  GstVvasTileCompositionIdentity identity;
+  GstVvasTileCompositionSlotSnapshot snapshot;
+  GstVvasTileCompositionStats stats;
+  ReservationGate *gate;
+  guint epoch_idx;
+  guint i;
+
+  coordinator = new_storage_coordinator (1, &gate);
+  for (epoch_idx = 0; epoch_idx < 2; epoch_idx++) {
+    for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++) {
+      g_assert_cmpint (gst_vvas_tile_composition_coordinator_acquire_tile
+          (coordinator, i, FALSE, &tiles[i]), ==,
+          GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+      g_assert_cmpint (gst_vvas_tile_composition_coordinator_mark_tile_ready
+          (tiles[i], i, GST_SECOND / 30), ==,
+          GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+    }
+    g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
+        (coordinator, tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output),
+        ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+    for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+      gst_vvas_tile_composition_lease_unref (tiles[i]);
+    gst_vvas_tile_composition_lease_get_identity (output, &identity);
+    g_assert_true (gst_vvas_tile_composition_coordinator_get_slot_snapshot
+        (coordinator, identity.slot_id, &snapshot));
+    g_assert_cmpint (snapshot.state, ==,
+        GST_VVAS_TILE_COMPOSITION_SLOT_DOWNSTREAM);
+
+    gst_vvas_tile_composition_lease_unref (output);
+    output = NULL;
+    g_assert_true (gst_vvas_tile_composition_coordinator_get_slot_snapshot
+        (coordinator, identity.slot_id, &snapshot));
+    g_assert_cmpint (snapshot.state, ==, GST_VVAS_TILE_COMPOSITION_SLOT_FREE);
+    g_assert_false (snapshot.storage_reserved);
+  }
+
+  gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
+  g_assert_cmpuint (stats.epochs_published, ==, 2);
+  g_assert_cmpuint (stats.epochs_aborted, ==, 0);
+  g_assert_cmpuint (gate->unreserve_count, ==, 2);
   assert_final_coordinator_ref_and_unref (coordinator);
 }
 
@@ -571,12 +635,10 @@ test_abort_epoch_rejects_downstream (void)
     gst_vvas_tile_composition_coordinator_mark_tile_ready (tiles[i], i,
         GST_SECOND / 30);
   }
-  gst_vvas_tile_composition_coordinator_begin_processing (coordinator, tiles,
+  gst_vvas_tile_composition_coordinator_publish (coordinator, tiles,
       GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output);
   for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
     gst_vvas_tile_composition_lease_unref (tiles[i]);
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_complete_processing
-      (output), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   gst_vvas_tile_composition_lease_get_identity (output, &identity);
 
   g_assert_cmpint (gst_vvas_tile_composition_coordinator_abort_epoch
@@ -618,11 +680,10 @@ test_output_lease_drop_unreserves (void)
     gst_vvas_tile_composition_coordinator_mark_tile_ready (tiles[i], i,
         GST_SECOND / 30);
   }
-  gst_vvas_tile_composition_coordinator_begin_processing (coordinator, tiles,
+  gst_vvas_tile_composition_coordinator_publish (coordinator, tiles,
       GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output);
   for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
     gst_vvas_tile_composition_lease_unref (tiles[i]);
-  gst_vvas_tile_composition_coordinator_complete_processing (output);
   gst_vvas_tile_composition_lease_get_identity (output, &identity);
 
   gst_vvas_tile_composition_lease_unref (output);
@@ -656,11 +717,10 @@ test_stopping_retires_unreturned_output (void)
     gst_vvas_tile_composition_coordinator_mark_tile_ready (tiles[i], i,
         GST_SECOND / 30);
   }
-  gst_vvas_tile_composition_coordinator_begin_processing (coordinator, tiles,
+  gst_vvas_tile_composition_coordinator_publish (coordinator, tiles,
       GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output);
   for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
     gst_vvas_tile_composition_lease_unref (tiles[i]);
-  gst_vvas_tile_composition_coordinator_complete_processing (output);
   gst_vvas_tile_composition_lease_get_identity (output, &identity);
   gst_vvas_tile_composition_coordinator_set_stopping (coordinator);
   g_assert_true (gst_vvas_tile_composition_coordinator_get_slot_snapshot
@@ -752,7 +812,7 @@ test_ready_but_unconsumed_drop_aborts (void)
 }
 
 static void
-test_begin_processing_rejects_invalid_sets (void)
+test_publish_rejects_invalid_sets (void)
 {
   GstVvasTileCompositionCoordinator *coordinator;
   GstVvasTileCompositionCoordinator *other_coordinator;
@@ -775,7 +835,7 @@ test_begin_processing_rejects_invalid_sets (void)
   gst_vvas_tile_composition_coordinator_acquire_tile (other_coordinator, 0,
       FALSE, &other);
 
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
       (coordinator, tiles, 3, &output), ==,
       GST_VVAS_TILE_COMPOSITION_RESULT_INVALID);
   g_assert_null (output);
@@ -783,13 +843,13 @@ test_begin_processing_rejects_invalid_sets (void)
   for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
     invalid[i] = tiles[i];
   invalid[3] = tiles[2];
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
       (coordinator, invalid, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output), ==,
       GST_VVAS_TILE_COMPOSITION_RESULT_DUPLICATE);
   g_assert_null (output);
 
   invalid[3] = other;
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
       (coordinator, invalid, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output), ==,
       GST_VVAS_TILE_COMPOSITION_RESULT_INVALID);
   g_assert_null (output);
@@ -828,13 +888,11 @@ test_output_release_and_stale_identity (void)
         (tiles[i], i, GST_SECOND / 30), ==,
         GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   }
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
       (coordinator, tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output), ==,
       GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
     gst_vvas_tile_composition_lease_unref (tiles[i]);
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_complete_processing
-      (output), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   gst_vvas_tile_composition_lease_get_identity (output, &old_output);
 
   gst_vvas_tile_composition_lease_unref (output);
@@ -1167,43 +1225,39 @@ test_publication_order_barrier (void)
   assert_same_epoch (tiles[0], GST_VVAS_TILE_COMPOSITION_TILE_COUNT);
   assert_same_epoch (tiles[1], GST_VVAS_TILE_COMPOSITION_TILE_COUNT);
 
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
       (coordinator, tiles[1], GST_VVAS_TILE_COMPOSITION_TILE_COUNT,
           &outputs[1]), ==, GST_VVAS_TILE_COMPOSITION_RESULT_WAITING);
   g_assert_null (outputs[1]);
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
-      (coordinator, tiles[0], GST_VVAS_TILE_COMPOSITION_TILE_COUNT,
-          &outputs[0]), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   g_assert_cmpint (gst_vvas_tile_composition_coordinator_wait_until_publishable
-      (tiles[1]
-          [0], GST_MSECOND), ==, GST_VVAS_TILE_COMPOSITION_RESULT_WAITING);
+      (tiles[1][0], GST_MSECOND), ==, GST_VVAS_TILE_COMPOSITION_RESULT_WAITING);
   gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
   g_assert_cmpuint (stats.publication_waits, ==, 1);
   g_assert_cmpuint (stats.publication_wait_timeouts, ==, 1);
+
+  /* The barrier lifts at publish, while outputs[0] is still held. */
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
+      (coordinator, tiles[0], GST_VVAS_TILE_COMPOSITION_TILE_COUNT,
+          &outputs[0]), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   for (tile_id = 0; tile_id < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; tile_id++)
     gst_vvas_tile_composition_lease_unref (tiles[0][tile_id]);
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_complete_processing
-      (outputs[0]), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   gst_vvas_tile_composition_lease_get_identity (outputs[0], &identities[0]);
-  gst_vvas_tile_composition_coordinator_mark_output_returned (coordinator,
-      &identities[0]);
-  gst_vvas_tile_composition_lease_unref (outputs[0]);
   g_assert_cmpint (gst_vvas_tile_composition_coordinator_wait_until_publishable
-      (tiles[1]
-          [0], GST_SECOND), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+      (tiles[1][0], GST_MSECOND), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
 
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
       (coordinator, tiles[1], GST_VVAS_TILE_COMPOSITION_TILE_COUNT,
           &outputs[1]), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   for (tile_id = 0; tile_id < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; tile_id++)
     gst_vvas_tile_composition_lease_unref (tiles[1][tile_id]);
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_complete_processing
-      (outputs[1]), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   gst_vvas_tile_composition_lease_get_identity (outputs[1], &identities[1]);
   g_assert_cmpuint (identities[1].epoch, >, identities[0].epoch);
   gst_vvas_tile_composition_coordinator_mark_output_returned (coordinator,
       &identities[1]);
   gst_vvas_tile_composition_lease_unref (outputs[1]);
+  gst_vvas_tile_composition_coordinator_mark_output_returned (coordinator,
+      &identities[0]);
+  gst_vvas_tile_composition_lease_unref (outputs[0]);
   gst_vvas_tile_composition_coordinator_unref (coordinator);
 }
 
@@ -1231,12 +1285,11 @@ test_reference_lifetime_and_output_refs (void)
     gst_vvas_tile_composition_coordinator_mark_tile_ready (tiles[i], i,
         GST_SECOND / 30);
   }
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
       (coordinator, tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output), ==,
       GST_VVAS_TILE_COMPOSITION_RESULT_OK);
   for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
     gst_vvas_tile_composition_lease_unref (tiles[i]);
-  gst_vvas_tile_composition_coordinator_complete_processing (output);
   gst_vvas_tile_composition_lease_get_identity (output, &identity);
   output_ref = gst_vvas_tile_composition_lease_ref (output);
   gst_vvas_tile_composition_coordinator_mark_output_returned (coordinator,
@@ -1276,11 +1329,10 @@ test_flush_preserves_downstream (void)
     gst_vvas_tile_composition_coordinator_mark_tile_ready (tiles[i], i,
         GST_SECOND / 30);
   }
-  gst_vvas_tile_composition_coordinator_begin_processing (coordinator, tiles,
+  gst_vvas_tile_composition_coordinator_publish (coordinator, tiles,
       GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output);
   for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
     gst_vvas_tile_composition_lease_unref (tiles[i]);
-  gst_vvas_tile_composition_coordinator_complete_processing (output);
   gst_vvas_tile_composition_lease_get_identity (output, &identity);
 
   gst_vvas_tile_composition_coordinator_set_flushing (coordinator, TRUE);
@@ -1294,44 +1346,6 @@ test_flush_preserves_downstream (void)
   gst_vvas_tile_composition_coordinator_mark_output_returned (coordinator,
       &identity);
   gst_vvas_tile_composition_lease_unref (output);
-  gst_vvas_tile_composition_coordinator_set_flushing (coordinator, FALSE);
-  assert_final_coordinator_ref_and_unref (coordinator);
-}
-
-static void
-test_flush_during_processing_returns_flushing (void)
-{
-  GstVvasTileCompositionCoordinator *coordinator;
-  GstVvasTileCompositionLease *tiles[GST_VVAS_TILE_COMPOSITION_TILE_COUNT] =
-      { NULL };
-  GstVvasTileCompositionLease *output = NULL;
-  GstVvasTileCompositionSlotSnapshot snapshot;
-  ReservationGate *gate;
-  guint i;
-
-  coordinator = new_storage_coordinator (1, &gate);
-  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++) {
-    g_assert_cmpint (gst_vvas_tile_composition_coordinator_acquire_tile
-        (coordinator, i, FALSE, &tiles[i]), ==,
-        GST_VVAS_TILE_COMPOSITION_RESULT_OK);
-    g_assert_cmpint (gst_vvas_tile_composition_coordinator_mark_tile_ready
-        (tiles[i], i, GST_SECOND / 30), ==,
-        GST_VVAS_TILE_COMPOSITION_RESULT_OK);
-  }
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
-      (coordinator, tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output), ==,
-      GST_VVAS_TILE_COMPOSITION_RESULT_OK);
-  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
-    gst_vvas_tile_composition_lease_unref (tiles[i]);
-
-  gst_vvas_tile_composition_coordinator_set_flushing (coordinator, TRUE);
-  g_assert_cmpint (gst_vvas_tile_composition_coordinator_complete_processing
-      (output), ==, GST_VVAS_TILE_COMPOSITION_RESULT_FLUSHING);
-  gst_vvas_tile_composition_lease_unref (output);
-  g_assert_true (gst_vvas_tile_composition_coordinator_get_slot_snapshot
-      (coordinator, 0, &snapshot));
-  g_assert_cmpint (snapshot.state, ==, GST_VVAS_TILE_COMPOSITION_SLOT_FREE);
-  g_assert_cmpuint (gate->unreserve_count, ==, 1);
   gst_vvas_tile_composition_coordinator_set_flushing (coordinator, FALSE);
   assert_final_coordinator_ref_and_unref (coordinator);
 }
@@ -1358,13 +1372,11 @@ test_out_of_order_output_release (void)
           (tiles[tile_id], tile_id, GST_SECOND / 30), ==,
           GST_VVAS_TILE_COMPOSITION_RESULT_OK);
     }
-    g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+    g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
         (coordinator, tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT,
             &outputs[epoch_idx]), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
     for (tile_id = 0; tile_id < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; tile_id++)
       gst_vvas_tile_composition_lease_unref (tiles[tile_id]);
-    g_assert_cmpint (gst_vvas_tile_composition_coordinator_complete_processing
-        (outputs[epoch_idx]), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
     gst_vvas_tile_composition_lease_get_identity (outputs[epoch_idx],
         &identities[epoch_idx]);
   }
@@ -1409,15 +1421,12 @@ test_randomized_fault_lifecycle (void)
               (tiles[tile_id], iteration, GST_SECOND / 30), ==,
               GST_VVAS_TILE_COMPOSITION_RESULT_OK);
         }
-        g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+        g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
             (coordinator, tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output),
             ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
         for (tile_id = 0; tile_id < GST_VVAS_TILE_COMPOSITION_TILE_COUNT;
             tile_id++)
           gst_vvas_tile_composition_lease_unref (tiles[tile_id]);
-        g_assert_cmpint
-            (gst_vvas_tile_composition_coordinator_complete_processing (output),
-            ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
         gst_vvas_tile_composition_lease_get_identity (output, &identity);
         if (g_test_rand_bit ()) {
           g_assert_cmpint
@@ -1590,15 +1599,13 @@ test_randomized_concurrent_producers (void)
 
     record = stored_value;
     assert_same_epoch (record->leases, GST_VVAS_TILE_COMPOSITION_TILE_COUNT);
-    g_assert_cmpint (gst_vvas_tile_composition_coordinator_begin_processing
+    g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
         (run.coordinator, record->leases, GST_VVAS_TILE_COMPOSITION_TILE_COUNT,
             &output), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
     for (tile_id = 0; tile_id < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; tile_id++) {
       gst_vvas_tile_composition_lease_unref (record->leases[tile_id]);
       record->leases[tile_id] = NULL;
     }
-    g_assert_cmpint (gst_vvas_tile_composition_coordinator_complete_processing
-        (output), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
     gst_vvas_tile_composition_lease_get_identity (output, &identity);
     g_assert_cmpuint (identity.epoch, ==, expected_epoch);
     g_usleep (g_test_rand_int_range (0, 1000));
@@ -1645,6 +1652,501 @@ test_required_mask_rejects_inactive_tile (void)
   gst_vvas_tile_composition_coordinator_unref (coordinator);
 }
 
+/* Three producers on a 2x2 grid: tile 2 has no pad and is never waited for. */
+static void
+test_required_mask_composes_subset (void)
+{
+  static const guint tile_ids[] = { 0, 1, 3 };
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *tiles[G_N_ELEMENTS (tile_ids)] = { NULL };
+  GstVvasTileCompositionLease *output = NULL;
+  GstVvasTileCompositionIdentity identity;
+  guint i;
+
+  coordinator = new_coordinator (1, 0xB, NULL);
+  for (i = 0; i < G_N_ELEMENTS (tile_ids); i++) {
+    g_assert_cmpint (gst_vvas_tile_composition_coordinator_acquire_tile
+        (coordinator, tile_ids[i], TRUE, &tiles[i]), ==,
+        GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+    g_assert_cmpint (gst_vvas_tile_composition_coordinator_mark_tile_ready
+        (tiles[i], 0, GST_SECOND / 30), ==,
+        GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+  }
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
+      (coordinator, tiles, 2, &output), ==,
+      GST_VVAS_TILE_COMPOSITION_RESULT_INVALID);
+  g_assert_null (output);
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
+      (coordinator, tiles, G_N_ELEMENTS (tile_ids), &output), ==,
+      GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+  for (i = 0; i < G_N_ELEMENTS (tile_ids); i++)
+    g_clear_pointer (&tiles[i], gst_vvas_tile_composition_lease_unref);
+  gst_vvas_tile_composition_lease_get_identity (output, &identity);
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_mark_output_returned
+      (coordinator, &identity), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+  gst_vvas_tile_composition_lease_unref (output);
+  gst_vvas_tile_composition_coordinator_unref (coordinator);
+}
+
+static void
+arm_startup (GstVvasTileCompositionCoordinator * coordinator,
+    guint probe_buffers)
+{
+  guint i;
+
+  gst_vvas_tile_composition_coordinator_set_startup_probe_buffers (coordinator,
+      probe_buffers);
+  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    gst_vvas_tile_composition_coordinator_begin_tile_startup (coordinator, i);
+}
+
+static GstVvasTileCompositionCoordinator *
+new_startup_coordinator (guint max_slots, guint probe_buffers)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+
+  coordinator = new_coordinator (max_slots, 0xF, NULL);
+  arm_startup (coordinator, probe_buffers);
+  return coordinator;
+}
+
+static void
+acquire_ok (GstVvasTileCompositionCoordinator * coordinator, guint tile_id,
+    GstVvasTileCompositionLease ** lease, GstVvasTileCompositionIdentity * id)
+{
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_acquire_tile
+      (coordinator, tile_id, TRUE, lease), ==,
+      GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+  if (id)
+    gst_vvas_tile_composition_lease_get_identity (*lease, id);
+}
+
+static void
+compose_and_release (GstVvasTileCompositionCoordinator * coordinator,
+    GstVvasTileCompositionLease ** tiles)
+{
+  GstVvasTileCompositionLease *output = NULL;
+  GstVvasTileCompositionIdentity identity;
+  guint i;
+
+  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++) {
+    g_assert_cmpint (gst_vvas_tile_composition_coordinator_mark_tile_ready
+        (tiles[i], i, GST_SECOND / 30), ==,
+        GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+  }
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_publish
+      (coordinator, tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT, &output), ==,
+      GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    g_clear_pointer (&tiles[i], gst_vvas_tile_composition_lease_unref);
+  gst_vvas_tile_composition_lease_get_identity (output, &identity);
+  g_assert_cmpint (gst_vvas_tile_composition_coordinator_mark_output_returned
+      (coordinator, &identity), ==, GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+  gst_vvas_tile_composition_lease_unref (output);
+}
+
+static void
+assert_slot_state (GstVvasTileCompositionCoordinator * coordinator,
+    guint slot_id, GstVvasTileCompositionSlotState state, guint issued_mask,
+    guint cancelled_mask)
+{
+  GstVvasTileCompositionSlotSnapshot snapshot;
+
+  g_assert_true (gst_vvas_tile_composition_coordinator_get_slot_snapshot
+      (coordinator, slot_id, &snapshot));
+  g_assert_cmpint (snapshot.state, ==, state);
+  if (state != GST_VVAS_TILE_COMPOSITION_SLOT_FREE) {
+    g_assert_cmphex (snapshot.issued_mask, ==, issued_mask);
+    g_assert_cmphex (snapshot.cancelled_mask, ==, cancelled_mask);
+  }
+}
+
+static void
+test_startup_probes_before_frames (void)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *tiles[GST_VVAS_TILE_COMPOSITION_TILE_COUNT] =
+      { NULL };
+  GstVvasTileCompositionIdentity probe_id;
+  GstVvasTileCompositionIdentity id;
+  GstVvasTileCompositionStats stats;
+  guint i;
+
+  coordinator = new_startup_coordinator (2, 1);
+  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    acquire_ok (coordinator, i, &tiles[i], i ? NULL : &probe_id);
+  assert_same_epoch (tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT);
+  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    g_clear_pointer (&tiles[i], gst_vvas_tile_composition_lease_unref);
+  assert_slot_state (coordinator, probe_id.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_FREE, 0, 0);
+
+  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    acquire_ok (coordinator, i, &tiles[i], i ? NULL : &id);
+  assert_same_epoch (tiles, GST_VVAS_TILE_COMPOSITION_TILE_COUNT);
+  g_assert_cmpuint (id.epoch, >, probe_id.epoch);
+  compose_and_release (coordinator, tiles);
+
+  gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
+  g_assert_cmpuint (stats.startup_probe_returns, ==, 4);
+  g_assert_cmpuint (stats.epochs_aborted, ==, 0);
+  g_assert_cmpuint (stats.epochs_published, ==, 1);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
+static void
+test_late_startup_probe_rejoins_epoch (void)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *tiles[GST_VVAS_TILE_COMPOSITION_TILE_COUNT] =
+      { NULL };
+  GstVvasTileCompositionLease *probe = NULL;
+  GstVvasTileCompositionIdentity first;
+  GstVvasTileCompositionIdentity probe_id;
+  GstVvasTileCompositionIdentity id;
+  GstVvasTileCompositionStats stats;
+  guint i;
+
+  coordinator = new_startup_coordinator (3, 1);
+  for (i = 0; i < 3; i++) {
+    acquire_ok (coordinator, i, &tiles[i], NULL);
+    g_clear_pointer (&tiles[i], gst_vvas_tile_composition_lease_unref);
+  }
+  for (i = 0; i < 3; i++)
+    acquire_ok (coordinator, i, &tiles[i], i ? NULL : &first);
+
+  acquire_ok (coordinator, 3, &probe, &probe_id);
+  g_assert_cmpuint (probe_id.epoch, ==, first.epoch);
+  gst_vvas_tile_composition_lease_unref (probe);
+  assert_slot_state (coordinator, first.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_WRITING, 0x7, 0);
+
+  acquire_ok (coordinator, 3, &tiles[3], &id);
+  g_assert_cmpuint (id.epoch, ==, first.epoch);
+  g_assert_cmpuint (id.slot_id, ==, first.slot_id);
+  compose_and_release (coordinator, tiles);
+
+  gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
+  g_assert_cmpuint (stats.startup_probe_returns, ==, 4);
+  g_assert_cmpuint (stats.epochs_aborted, ==, 0);
+  g_assert_cmpuint (stats.epochs_published, ==, 1);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
+static void
+test_startup_probe_with_frame_producers (void)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *tiles[GST_VVAS_TILE_COMPOSITION_TILE_COUNT] =
+      { NULL };
+  GstVvasTileCompositionLease *probe = NULL;
+  GstVvasTileCompositionIdentity first;
+  GstVvasTileCompositionIdentity id;
+  GstVvasTileCompositionStats stats;
+  guint i;
+
+  coordinator = new_startup_coordinator (2, 1);
+  for (i = 1; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    acquire_ok (coordinator, i, &tiles[i], i == 1 ? &first : NULL);
+  acquire_ok (coordinator, 0, &probe, &id);
+  g_assert_cmpuint (id.epoch, ==, first.epoch);
+  gst_vvas_tile_composition_lease_unref (probe);
+  assert_slot_state (coordinator, first.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_WRITING, 0xE, 0);
+
+  acquire_ok (coordinator, 0, &tiles[0], &id);
+  g_assert_cmpuint (id.epoch, ==, first.epoch);
+  compose_and_release (coordinator, tiles);
+
+  gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
+  g_assert_cmpuint (stats.startup_probe_returns, ==, 1);
+  g_assert_cmpuint (stats.epochs_aborted, ==, 0);
+  g_assert_cmpuint (stats.epochs_published, ==, 1);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
+static void
+test_startup_probe_disabled_aborts (void)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *tiles[GST_VVAS_TILE_COMPOSITION_TILE_COUNT] =
+      { NULL };
+  GstVvasTileCompositionLease *probe = NULL;
+  GstVvasTileCompositionIdentity first;
+  GstVvasTileCompositionStats stats;
+  guint i;
+
+  coordinator = new_startup_coordinator (2, 0);
+  for (i = 1; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    acquire_ok (coordinator, i, &tiles[i], i == 1 ? &first : NULL);
+  acquire_ok (coordinator, 0, &probe, NULL);
+  gst_vvas_tile_composition_lease_unref (probe);
+  assert_slot_state (coordinator, first.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_ABORTING, 0xF, 0x1);
+
+  for (i = 1; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    g_clear_pointer (&tiles[i], gst_vvas_tile_composition_lease_unref);
+  gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
+  g_assert_cmpuint (stats.startup_probe_returns, ==, 0);
+  g_assert_cmpuint (stats.epochs_aborted, ==, 1);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
+static void
+test_startup_drop_with_lookahead_aborts (void)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *early = NULL;
+  GstVvasTileCompositionLease *later = NULL;
+  GstVvasTileCompositionLease *other = NULL;
+  GstVvasTileCompositionIdentity id;
+  GstVvasTileCompositionStats stats;
+
+  coordinator = new_startup_coordinator (2, 1);
+  acquire_ok (coordinator, 0, &early, &id);
+  acquire_ok (coordinator, 0, &later, NULL);
+  acquire_ok (coordinator, 1, &other, NULL);
+  gst_vvas_tile_composition_lease_unref (early);
+  assert_slot_state (coordinator, id.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_ABORTING, 0x3, 0x1);
+  gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
+  g_assert_cmpuint (stats.startup_probe_returns, ==, 0);
+
+  gst_vvas_tile_composition_lease_unref (other);
+  gst_vvas_tile_composition_lease_unref (later);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
+static void
+test_drop_after_first_frame_aborts (void)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *tiles[GST_VVAS_TILE_COMPOSITION_TILE_COUNT] =
+      { NULL };
+  GstVvasTileCompositionIdentity id;
+  GstVvasTileCompositionStats stats;
+  guint i;
+
+  coordinator = new_startup_coordinator (2, 1);
+  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    acquire_ok (coordinator, i, &tiles[i], NULL);
+  compose_and_release (coordinator, tiles);
+
+  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    acquire_ok (coordinator, i, &tiles[i], i ? NULL : &id);
+  g_clear_pointer (&tiles[0], gst_vvas_tile_composition_lease_unref);
+  assert_slot_state (coordinator, id.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_ABORTING, 0xF, 0x1);
+
+  for (i = 1; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    g_clear_pointer (&tiles[i], gst_vvas_tile_composition_lease_unref);
+  gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
+  g_assert_cmpuint (stats.startup_probe_returns, ==, 0);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
+static void
+test_startup_drop_while_pool_flushing_aborts (void)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *probe = NULL;
+  GstVvasTileCompositionLease *other = NULL;
+  GstVvasTileCompositionIdentity id;
+  GstVvasTileCompositionStats stats;
+
+  coordinator = new_startup_coordinator (2, 1);
+  acquire_ok (coordinator, 1, &other, &id);
+  acquire_ok (coordinator, 0, &probe, NULL);
+  gst_vvas_tile_composition_coordinator_set_pool_flushing (coordinator, 0,
+      TRUE);
+  gst_vvas_tile_composition_lease_unref (probe);
+  assert_slot_state (coordinator, id.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_ABORTING, 0x3, 0x1);
+
+  gst_vvas_tile_composition_coordinator_set_pool_flushing (coordinator, 0,
+      FALSE);
+  gst_vvas_tile_composition_lease_unref (other);
+  gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
+  g_assert_cmpuint (stats.startup_probe_returns, ==, 0);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
+static void
+test_startup_allowance_rearms_on_restart (void)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *other = NULL;
+  GstVvasTileCompositionLease *lease = NULL;
+  GstVvasTileCompositionIdentity id;
+  GstVvasTileCompositionStats stats;
+
+  coordinator = new_startup_coordinator (3, 1);
+  acquire_ok (coordinator, 1, &other, &id);
+  acquire_ok (coordinator, 0, &lease, NULL);
+  gst_vvas_tile_composition_lease_unref (lease);
+  assert_slot_state (coordinator, id.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_WRITING, 0x2, 0);
+
+  /* The allowance is spent, so a second unused release aborts. */
+  acquire_ok (coordinator, 0, &lease, NULL);
+  gst_vvas_tile_composition_lease_unref (lease);
+  assert_slot_state (coordinator, id.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_ABORTING, 0x3, 0x1);
+  g_clear_pointer (&other, gst_vvas_tile_composition_lease_unref);
+
+  /* A new producer start re-arms it, so the first unused release after it,
+   * even an unwritten real frame, keeps the epoch open. */
+  gst_vvas_tile_composition_coordinator_begin_tile_startup (coordinator, 0);
+  acquire_ok (coordinator, 1, &other, &id);
+  acquire_ok (coordinator, 0, &lease, NULL);
+  gst_vvas_tile_composition_lease_unref (lease);
+  assert_slot_state (coordinator, id.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_WRITING, 0x2, 0);
+  acquire_ok (coordinator, 0, &lease, NULL);
+  gst_vvas_tile_composition_lease_get_identity (lease, &id);
+  assert_slot_state (coordinator, id.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_WRITING, 0x3, 0);
+
+  gst_vvas_tile_composition_lease_unref (lease);
+  gst_vvas_tile_composition_lease_unref (other);
+  gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
+  g_assert_cmpuint (stats.startup_probe_returns, ==, 2);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
+static void
+test_startup_copy_keeps_lease_until_consumed (void)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *tiles[GST_VVAS_TILE_COMPOSITION_TILE_COUNT] =
+      { NULL };
+  GstVvasTileCompositionLease *copy;
+  GstVvasTileCompositionIdentity id;
+  GstVvasTileCompositionStats stats;
+  guint i;
+
+  coordinator = new_startup_coordinator (2, 1);
+  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    acquire_ok (coordinator, i, &tiles[i], i ? NULL : &id);
+  copy = gst_vvas_tile_composition_lease_ref (tiles[0]);
+  gst_vvas_tile_composition_lease_unref (tiles[0]);
+  tiles[0] = copy;
+  assert_slot_state (coordinator, id.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_WRITING, 0xF, 0);
+  compose_and_release (coordinator, tiles);
+
+  gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
+  g_assert_cmpuint (stats.startup_probe_returns, ==, 0);
+  g_assert_cmpuint (stats.epochs_aborted, ==, 0);
+  g_assert_cmpuint (stats.epochs_published, ==, 1);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
+static void
+test_startup_probe_unreserves_once (void)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *tiles[GST_VVAS_TILE_COMPOSITION_TILE_COUNT] =
+      { NULL };
+  GstVvasTileCompositionIdentity id;
+  ReservationGate *gate = NULL;
+  guint i;
+
+  coordinator = new_storage_coordinator (2, &gate);
+  arm_startup (coordinator, 1);
+  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    acquire_ok (coordinator, i, &tiles[i], i ? NULL : &id);
+  for (i = 0; i < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; i++)
+    g_clear_pointer (&tiles[i], gst_vvas_tile_composition_lease_unref);
+  assert_slot_state (coordinator, id.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_FREE, 0, 0);
+  g_assert_cmpuint (gate->reserve_count, ==, 1);
+  g_assert_cmpuint (gate->unreserve_count, ==, 1);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
+typedef enum
+{
+  STARTUP_STOP_FLUSH,
+  STARTUP_STOP_TILE_FLUSH,
+  STARTUP_STOP_STOPPING,
+  STARTUP_STOP_CANCEL,
+} StartupStopKind;
+
+static void
+assert_startup_release_not_returned (StartupStopKind kind)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *probe = NULL;
+  GstVvasTileCompositionLease *other = NULL;
+  GstVvasTileCompositionStats stats;
+
+  coordinator = new_startup_coordinator (2, 1);
+  acquire_ok (coordinator, 1, &other, NULL);
+  acquire_ok (coordinator, 0, &probe, NULL);
+  switch (kind) {
+    case STARTUP_STOP_FLUSH:
+      gst_vvas_tile_composition_coordinator_set_flushing (coordinator, TRUE);
+      break;
+    case STARTUP_STOP_TILE_FLUSH:
+      gst_vvas_tile_composition_coordinator_set_tile_flushing (coordinator, 0,
+          TRUE);
+      break;
+    case STARTUP_STOP_STOPPING:
+      gst_vvas_tile_composition_coordinator_set_stopping (coordinator);
+      break;
+    case STARTUP_STOP_CANCEL:
+      g_assert_cmpint (gst_vvas_tile_composition_coordinator_cancel_tile
+          (probe, GST_VVAS_TILE_COMPOSITION_ABORT_EXPLICIT), ==,
+          GST_VVAS_TILE_COMPOSITION_RESULT_OK);
+      break;
+  }
+  gst_vvas_tile_composition_lease_unref (probe);
+  gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
+  g_assert_cmpuint (stats.startup_probe_returns, ==, 0);
+  g_assert_cmpuint (stats.epochs_aborted, ==, 1);
+
+  gst_vvas_tile_composition_lease_unref (other);
+  if (kind == STARTUP_STOP_FLUSH)
+    gst_vvas_tile_composition_coordinator_set_flushing (coordinator, FALSE);
+  else if (kind == STARTUP_STOP_TILE_FLUSH)
+    gst_vvas_tile_composition_coordinator_set_tile_flushing (coordinator, 0,
+        FALSE);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
+static void
+test_startup_release_during_flush_stop_cancel (void)
+{
+  assert_startup_release_not_returned (STARTUP_STOP_FLUSH);
+  assert_startup_release_not_returned (STARTUP_STOP_TILE_FLUSH);
+  assert_startup_release_not_returned (STARTUP_STOP_STOPPING);
+  assert_startup_release_not_returned (STARTUP_STOP_CANCEL);
+}
+
+static void
+test_startup_old_lease_after_restart_aborts (void)
+{
+  GstVvasTileCompositionCoordinator *coordinator;
+  GstVvasTileCompositionLease *old = NULL;
+  GstVvasTileCompositionLease *other = NULL;
+  GstVvasTileCompositionIdentity id;
+  GstVvasTileCompositionStats stats;
+
+  coordinator = new_startup_coordinator (2, 1);
+  acquire_ok (coordinator, 0, &old, &id);
+  acquire_ok (coordinator, 1, &other, NULL);
+  gst_vvas_tile_composition_coordinator_begin_tile_startup (coordinator, 0);
+  gst_vvas_tile_composition_lease_unref (old);
+  assert_slot_state (coordinator, id.slot_id,
+      GST_VVAS_TILE_COMPOSITION_SLOT_ABORTING, 0x3, 0x1);
+  gst_vvas_tile_composition_coordinator_get_stats (coordinator, &stats);
+  g_assert_cmpuint (stats.startup_probe_returns, ==, 0);
+
+  gst_vvas_tile_composition_lease_unref (other);
+  assert_final_coordinator_ref_and_unref (coordinator);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -1663,8 +2165,13 @@ main (int argc, char **argv)
       test_abort_epoch_writing_lifecycle);
   g_test_add_func ("/vvas/tile-composition-coordinator/abort-ready",
       test_abort_epoch_ready_lifecycle);
-  g_test_add_func ("/vvas/tile-composition-coordinator/abort-processing",
-      test_abort_epoch_processing_lifecycle);
+  g_test_add_func ("/vvas/tile-composition-coordinator/flush-before-publish",
+      test_flush_before_publish_returns_flushing);
+  g_test_add_func
+      ("/vvas/tile-composition-coordinator/tile-flush-before-publish",
+      test_tile_flush_before_publish_returns_flushing);
+  g_test_add_func ("/vvas/tile-composition-coordinator/publish-no-consumer",
+      test_publish_without_consumer_retires);
   g_test_add_func ("/vvas/tile-composition-coordinator/abort-downstream",
       test_abort_epoch_rejects_downstream);
   g_test_add_func ("/vvas/tile-composition-coordinator/output-lease-drop",
@@ -1677,7 +2184,7 @@ main (int argc, char **argv)
   g_test_add_func ("/vvas/tile-composition-coordinator/ready-drop-abort",
       test_ready_but_unconsumed_drop_aborts);
   g_test_add_func ("/vvas/tile-composition-coordinator/invalid-processing-set",
-      test_begin_processing_rejects_invalid_sets);
+      test_publish_rejects_invalid_sets);
   g_test_add_func ("/vvas/tile-composition-coordinator/stale-output",
       test_output_release_and_stale_identity);
   g_test_add_func ("/vvas/tile-composition-coordinator/flush-wakeup",
@@ -1692,8 +2199,6 @@ main (int argc, char **argv)
       test_reference_lifetime_and_output_refs);
   g_test_add_func ("/vvas/tile-composition-coordinator/flush-downstream",
       test_flush_preserves_downstream);
-  g_test_add_func ("/vvas/tile-composition-coordinator/flush-processing",
-      test_flush_during_processing_returns_flushing);
   g_test_add_func ("/vvas/tile-composition-coordinator/output-release-order",
       test_out_of_order_output_release);
   g_test_add_func
@@ -1703,6 +2208,34 @@ main (int argc, char **argv)
       test_randomized_concurrent_producers);
   g_test_add_func ("/vvas/tile-composition-coordinator/required-mask",
       test_required_mask_rejects_inactive_tile);
+  g_test_add_func ("/vvas/tile-composition-coordinator/required-mask-subset",
+      test_required_mask_composes_subset);
+  g_test_add_func ("/vvas/tile-composition-coordinator/startup-probes",
+      test_startup_probes_before_frames);
+  g_test_add_func ("/vvas/tile-composition-coordinator/startup-late-probe",
+      test_late_startup_probe_rejoins_epoch);
+  g_test_add_func
+      ("/vvas/tile-composition-coordinator/startup-probe-frame-producers",
+      test_startup_probe_with_frame_producers);
+  g_test_add_func ("/vvas/tile-composition-coordinator/startup-probe-disabled",
+      test_startup_probe_disabled_aborts);
+  g_test_add_func ("/vvas/tile-composition-coordinator/startup-lookahead-drop",
+      test_startup_drop_with_lookahead_aborts);
+  g_test_add_func ("/vvas/tile-composition-coordinator/started-drop",
+      test_drop_after_first_frame_aborts);
+  g_test_add_func ("/vvas/tile-composition-coordinator/startup-pool-flush",
+      test_startup_drop_while_pool_flushing_aborts);
+  g_test_add_func ("/vvas/tile-composition-coordinator/startup-rearm",
+      test_startup_allowance_rearms_on_restart);
+  g_test_add_func ("/vvas/tile-composition-coordinator/startup-copied-lease",
+      test_startup_copy_keeps_lease_until_consumed);
+  g_test_add_func ("/vvas/tile-composition-coordinator/startup-unreserve-once",
+      test_startup_probe_unreserves_once);
+  g_test_add_func
+      ("/vvas/tile-composition-coordinator/startup-flush-stop-cancel",
+      test_startup_release_during_flush_stop_cancel);
+  g_test_add_func ("/vvas/tile-composition-coordinator/startup-old-lease",
+      test_startup_old_lease_after_restart_aborts);
 
   result = g_test_run ();
   gst_debug_remove_log_function (fail_on_composition_error);

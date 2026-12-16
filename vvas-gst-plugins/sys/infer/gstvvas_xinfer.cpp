@@ -1130,7 +1130,8 @@ vvas_xinfer_ppe_init (GstVvas_XInfer *self)
 
   GST_DEBUG_OBJECT (self, "Query Image Process Library caps");
   lib_caps =
-      vvas_image_process_get_capabilities (priv->pre_proc->core_handle->name);
+      vvas_image_process_get_capabilities (priv->pre_proc->core_handle->name,
+      priv->pre_proc->init_config.lib_config);
   if (!lib_caps) {
     GST_ERROR_OBJECT (self,
         "Failed to query Image Process Library caps for library: %s."
@@ -1308,7 +1309,7 @@ vvas_xinfer_postproc_init (GstVvas_XInfer *self)
   priv->post_proc->handle =
       vvas_postprocess_create (priv->post_proc->json_string,
       priv->post_proc->library_path, t_info, num_tensors,
-      priv->infer->model_config.batch_size, priv->core_log_level);
+      priv->infer->model_config.output_batch_size, priv->core_log_level);
   if (!priv->post_proc->handle) {
     if (!g_file_test (priv->post_proc->library_path, G_FILE_TEST_EXISTS)) {
       GST_ERROR_OBJECT (self,
@@ -1323,20 +1324,26 @@ vvas_xinfer_postproc_init (GstVvas_XInfer *self)
   /* Create Memory pool for tensor data */
   std::vector < size_t >sizes = { };
 
+  /* Size buffers to the allocation size (includes HW padding), not the logical
+   * size_in_bytes, so backing BOs are large enough for padded HW output. */
   for (guint i = 0; i < priv->infer->model_config.num_out_tensors; i++) {
-    sizes.push_back (priv->infer->model_config.out_tensors[i].size);
+    sizes.push_back (priv->infer->model_config.out_tensor_alloc_size[i]);
   }
 
-  /* Size of buffer pool = TENSOR_POOL_SIZE_MULTIPLIER * infer->max_queue
-   * Assuming infer->max_queue = batch_size, then 1 batch infer is processing,
-   * 1 batch is in Post Process Queue and 1 batch Post Process thread is processing.
+  /* One tensor set is acquired per input frame, so the pool stays at least as
+   * deep as the frame queue (infer, postprocess queue, postprocess thread).
+   * A larger output batch needs at least that many sets in flight as well.
    */
+  guint tensor_slots = priv->infer->max_queue;
+  if (priv->infer->model_config.output_batch_size > tensor_slots)
+    tensor_slots = priv->infer->model_config.output_batch_size;
+
   VvasAllocationType mem_type =
       priv->infer->vart_info.out_tensor_type ==
       vart::TensorType::HW ? VVAS_ALLOC_TYPE_CMA : VVAS_ALLOC_TYPE_NON_CMA;
   priv->post_proc->tensor_pool =
       new VvasTensorPool (priv->post_proc->vvas_ctx,
-      TENSOR_POOL_SIZE_MULTIPLIER * priv->infer->max_queue, mem_type,
+      TENSOR_POOL_SIZE_MULTIPLIER * tensor_slots, mem_type,
       VVAS_ALLOC_FLAG_NONE, priv->infer->vart_info.mbank_idx, sizes);
 
   GST_DEBUG_OBJECT (self, "Post-Process created successfully");
@@ -1494,7 +1501,10 @@ priv_fill_model_config_vart (GstVvas_XInfer *self)
       priv->infer->vart_info.
       runner->get_tensors_info (vart::TensorDirection::OUTPUT,
       priv->infer->vart_info.out_tensor_type);
-  size_t batch_size = priv->infer->vart_info.runner->get_batch_size ();
+  size_t input_batch_size =
+      priv->infer->vart_info.runner->get_batch_size (vart::TensorDirection::INPUT);
+  size_t output_batch_size =
+      priv->infer->vart_info.runner->get_batch_size (vart::TensorDirection::OUTPUT);
 
   priv->infer->model_config.num_in_tensors =
       priv->infer->vart_info.runner->get_num_input_tensors ();
@@ -1550,6 +1560,8 @@ priv_fill_model_config_vart (GstVvas_XInfer *self)
     }
     priv->infer->model_config.in_tensors[i].size =
         input_tensors_info[i].size_in_bytes;
+    priv->infer->model_config.in_tensor_alloc_size[i] =
+        input_tensors_info[i].allocation_size_in_bytes;
     priv->infer->model_config.in_tensors[i].data_type =
         get_vvas_tensor_data_type (input_tensors_info[i].data_type);
     auto quant =
@@ -1572,7 +1584,22 @@ priv_fill_model_config_vart (GstVvas_XInfer *self)
    * GENERIC layouts are resolved from 4D shape heuristics so HW/SW preprocessing
    * can pick a concrete video format (NCHW/NHWC). */
   vart::MemoryLayout effective_layout = input_tensors_info[0].memory_layout;
-  priv->infer->model_config.batch_size = static_cast<uint32_t>(batch_size);
+  priv->infer->model_config.batch_size = static_cast<uint32_t>(input_batch_size);
+  priv->infer->model_config.output_batch_size =
+      static_cast<uint32_t>(output_batch_size);
+  if (!priv->infer->model_config.output_batch_size) {
+    GST_ERROR_OBJECT (self, "Runner reported output batch size of 0");
+    goto vart_error_free_in_tensors;
+  }
+  if (priv->infer->model_config.output_batch_size >
+      priv->infer->model_config.batch_size) {
+    GST_ERROR_OBJECT (self,
+        "Output batch size %u exceeds input batch size %u; vvas_xinfer "
+        "cannot attach extra outputs to source GstBuffers",
+        priv->infer->model_config.output_batch_size,
+        priv->infer->model_config.batch_size);
+    goto vart_error_free_in_tensors;
+  }
 
   if (effective_layout == vart::MemoryLayout::GENERIC) {
     std::string generic_reason;
@@ -1655,6 +1682,8 @@ priv_fill_model_config_vart (GstVvas_XInfer *self)
     }
     priv->infer->model_config.out_tensors[i].size =
         output_tensors_info[i].size_in_bytes;
+    priv->infer->model_config.out_tensor_alloc_size[i] =
+        output_tensors_info[i].allocation_size_in_bytes;
     priv->infer->model_config.out_tensors[i].data_type =
         get_vvas_tensor_data_type (output_tensors_info[i].data_type);
     auto quant =
@@ -1924,6 +1953,8 @@ vvas_xinfer_infer_init (GstVvas_XInfer *self)
       priv->infer->model_config.in_tensors[i].size =
           get_tensor_size_in_bytes (ort_tensor_info.GetElementType (),
           std::move (tensor_shape));
+      priv->infer->model_config.in_tensor_alloc_size[i] =
+          priv->infer->model_config.in_tensors[i].size;
       priv->infer->model_config.in_tensors[i].data_type =
           get_vvas_tensor_data_type (ort_tensor_info);
       priv->infer->model_config.in_tensors[i].scale_coeff = DEFAULT_QT_FCTR;
@@ -1931,9 +1962,12 @@ vvas_xinfer_infer_init (GstVvas_XInfer *self)
           priv->infer->ort_info.input_tensor_layout.c_str ());
     }
 
-    /* Set batch size, model height, and model width based on input tensor layout */
+    /* Set batch size, model height, and model width based on input tensor layout.
+     * ONNX has no direction-specific batch API, so both sides use the input shape. */
     priv->infer->model_config.batch_size =
         priv->infer->model_config.in_tensors[0].shape[0];
+    priv->infer->model_config.output_batch_size =
+        priv->infer->model_config.batch_size;
     if (priv->infer->ort_info.input_tensor_layout == "NCHW") {
       priv->infer->model_config.model_height =
           priv->infer->model_config.in_tensors[0].shape[2];
@@ -1994,6 +2028,8 @@ vvas_xinfer_infer_init (GstVvas_XInfer *self)
       priv->infer->model_config.out_tensors[i].size =
           get_tensor_size_in_bytes (ort_tensor_info.GetElementType (),
           std::move (tensor_shape));
+      priv->infer->model_config.out_tensor_alloc_size[i] =
+          priv->infer->model_config.out_tensors[i].size;
       priv->infer->model_config.out_tensors[i].data_type =
           get_vvas_tensor_data_type (ort_tensor_info);
       priv->infer->model_config.out_tensors[i].scale_coeff = DEFAULT_QT_FCTR;
@@ -2062,8 +2098,9 @@ vvas_xinfer_infer_init (GstVvas_XInfer *self)
         priv->infer->input_tensor_format ==
         VVAS_VIDEO_FORMAT_UNKNOWN ? priv->infer->model_format : priv->
         infer->input_tensor_format);
-    GST_DEBUG_OBJECT (self, "Number of Batches: %d",
-        priv->infer->model_config.batch_size);
+    GST_DEBUG_OBJECT (self, "Input batch size: %u, Output batch size: %u",
+        priv->infer->model_config.batch_size,
+        priv->infer->model_config.output_batch_size);
     GST_DEBUG_OBJECT (self, "Number of Inputs: %ld",
         priv->infer->model_config.num_in_tensors);
     GST_DEBUG_OBJECT (self, "Number of Outputs: %ld",
@@ -4043,12 +4080,17 @@ vvas_xinfer_unmap_job_io (GstVvas_XInfer * self, InferJobContext * ctx)
 {
   GstVvas_XInferPrivate *priv = self->priv;
 
-  for (guint b = 0; b < ctx->batch.size (); b++) {
-    /* SW-mapped output tensors (mapped only when output tensor type is CPU) */
-    if (!ctx->hw_output) {
-      priv->post_proc->tensor_pool->unmap_memories (*ctx->batch[b]->tensors,
+  /* SW-mapped output tensors (mapped only when output tensor type is CPU).
+   * Output count can differ from the number of input frames. */
+  if (!ctx->hw_output) {
+    for (guint b = 0; b < ctx->output_batch.size (); b++) {
+      priv->post_proc->tensor_pool->unmap_memories (
+          *ctx->output_batch[b]->tensors,
           ctx->mapped_outputs[b]);
     }
+  }
+
+  for (guint b = 0; b < ctx->batch.size (); b++) {
     /* SW-mapped input frames (mapped only when input tensor type is CPU) */
     if (!ctx->hw_input) {
       auto vret = vvas_video_frame_unmap (ctx->batch[b]->vvas_frame,
@@ -4157,6 +4199,9 @@ vvas_xinfer_infer_loop (gpointer data)
   vector < vector < VvasMemoryMapInfo >> mapped_outputs;
   vector < VvasVideoFrame * >hw_inputs;
   vector < vector < VvasMemory * > >hw_outputs;
+  guint mapped_input_count = 0;
+  guint mapped_output_count = 0;
+  guint acquired_output_count = 0;
 
   /* Mark thread is running */
   priv->infer->thread_state = VVAS_THREAD_RUNNING;
@@ -4303,13 +4348,37 @@ vvas_xinfer_infer_loop (gpointer data)
       mapped_inputs.clear ();
       mapped_inputs.resize (cur_batch_size);
       mapped_outputs.clear ();
-      mapped_outputs.resize (cur_batch_size);
       hw_inputs.clear ();
       hw_outputs.clear ();
+      mapped_input_count = 0;
+      mapped_output_count = 0;
+      acquired_output_count = 0;
 
-      /*Map inputs and outputs to help create input/output tensors */
+      /* Symmetric models preserve partial-batch behavior. Asymmetric VART
+       * models always provide the runner's fixed output batch size. */
+      guint actual_output_batch_size = cur_batch_size;
+      if (priv->infer->runtime == MLRuntime::VART &&
+          priv->infer->model_config.batch_size !=
+          priv->infer->model_config.output_batch_size) {
+        actual_output_batch_size =
+            priv->infer->model_config.output_batch_size;
+      }
+
+      /* Every VVAS output must be attached to a source GstBuffer. */
+      if (actual_output_batch_size > cur_batch_size) {
+        GST_ERROR_OBJECT (self,
+            "output batch size %u exceeds current input batch size %u; "
+            "no source GstBuffer is available for the extra outputs",
+            actual_output_batch_size, cur_batch_size);
+        goto error;
+      }
+      GST_DEBUG_OBJECT (self,
+          "Preparing inference tensors: input batch=%u, output batch=%u",
+          cur_batch_size, actual_output_batch_size);
+      mapped_outputs.resize (actual_output_batch_size);
+
+      /* Map inputs to help create input tensors. */
       for (guint b = 0; b < cur_batch_size; b++) {
-        /* Map the inputs */
         if (hw_input) {
           hw_inputs.push_back (batch_frames[b]->vvas_frame);
         } else {
@@ -4319,13 +4388,19 @@ vvas_xinfer_infer_loop (gpointer data)
             GST_ERROR_OBJECT (self, "couldn't map input frame for reading");
             goto error;
           }
+          mapped_input_count++;
         }
+      }
 
+      /* Acquire and map the direction-specific number of output tensor sets.
+       * The first output frames own these sets through postprocessing. */
+      for (guint b = 0; b < actual_output_batch_size; b++) {
         /* Prepare pointers to store output tensor data */
         batch_frames[b]->tensors = new vector < VvasMemory * >;
         GST_DEBUG_OBJECT (self, "acquiring memory for tensors");
         *batch_frames[b]->tensors =
             priv->post_proc->tensor_pool->acquire_memories ();
+        acquired_output_count++;
         GST_DEBUG_OBJECT (self, "acquired memory for tensors: %p %p",
             batch_frames[b]->tensors, (*batch_frames[b]->tensors)[0]);
         if (hw_output) {
@@ -4335,6 +4410,7 @@ vvas_xinfer_infer_loop (gpointer data)
               priv->post_proc->tensor_pool->
               map_memories (*batch_frames[b]->tensors, VVAS_DATA_MAP_WRITE);
           mapped_outputs[b] = std::move (tensor_map_info);
+          mapped_output_count++;
         }
       }
 
@@ -4358,10 +4434,12 @@ vvas_xinfer_infer_loop (gpointer data)
 
         if(hw_output){
           vart_out = priv_create_vart_output_hw (priv->infer->vart_info.runner,
-              hw_outputs, cur_batch_size, priv->infer->model_config.num_out_tensors);
+              hw_outputs, actual_output_batch_size,
+              priv->infer->model_config.num_out_tensors);
         } else {
           vart_out = priv_create_vart_output_sw (priv->infer->vart_info.runner,
-              mapped_outputs, cur_batch_size, priv->infer->model_config.num_out_tensors);
+              mapped_outputs, actual_output_batch_size,
+              priv->infer->model_config.num_out_tensors);
         }
         if(!vart_out) {
           goto error;
@@ -4398,6 +4476,8 @@ vvas_xinfer_infer_loop (gpointer data)
           infer_frames.begin () + total_queued_size);
       ctx->batch.assign (batch_frames.begin (),
           batch_frames.begin () + cur_batch_size);
+      ctx->output_batch.assign (batch_frames.begin (),
+          batch_frames.begin () + actual_output_batch_size);
       ctx->mapped_inputs = std::move (mapped_inputs);
       ctx->mapped_outputs = std::move (mapped_outputs);
       ctx->vart_in = std::move (vart_in);
@@ -4516,7 +4596,7 @@ vvas_xinfer_infer_loop (gpointer data)
       delete ctx;
     }
 
-    if (priv->infer->level > 1 && (batch_len - cur_queued_size > 0)) {
+    if (priv->infer->level > 1 && (batch_len > cur_queued_size)) {
       GST_LOG_OBJECT (self, "processing pending %d inference frames",
           batch_len - cur_queued_size);
       batch_len = batch_len - cur_queued_size;
@@ -4581,20 +4661,20 @@ exit:
 error:
   /* Release any tensors and input mappings held for the current batch
    * to avoid leaking tensor pool memory and mapped frames on error. */
-  for (guint b = 0; b < cur_batch_size; b++) {
+  for (guint b = 0; b < acquired_output_count; b++) {
     if (batch_frames[b] && batch_frames[b]->tensors) {
-      /* SW-mapped output tensors (mapped only when output tensor type is CPU) */
-      if (!hw_output) {
+      if (!hw_output && b < mapped_output_count)
         priv->post_proc->tensor_pool->unmap_memories (
             *batch_frames[b]->tensors, mapped_outputs[b]);
-      }
       priv->post_proc->tensor_pool->
           release_memories (*batch_frames[b]->tensors);
       delete batch_frames[b]->tensors;
       batch_frames[b]->tensors = nullptr;
     }
-    /* SW-mapped input frames (mapped only when input tensor type is CPU) */
-    if (!hw_input && batch_frames[b] && batch_frames[b]->vvas_frame) {
+  }
+  /* SW-mapped input frames (mapped only when input tensor type is CPU). */
+  for (guint b = 0; b < mapped_input_count; b++) {
+    if (batch_frames[b] && batch_frames[b]->vvas_frame) {
       vvas_video_frame_unmap (batch_frames[b]->vvas_frame, &mapped_inputs[b]);
     }
   }
@@ -5796,7 +5876,7 @@ gst_vvas_xinfer_query (GstBaseTransform *trans,
         /* Get image process capabilities for default library */
         caps =
             vvas_image_process_get_capabilities (priv->pre_proc->
-            core_handle->name);
+            core_handle->name, priv->pre_proc->init_config.lib_config);
         if (!caps) {
           gst_caps_unref (newcap);
           gst_caps_unref (allcaps);

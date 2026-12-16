@@ -34,8 +34,8 @@ gst_vvas_xtilecompositor_align_fronts (GstVvasXTileCompositorPeekFrontFunc
     peek_front, GstVvasXTileCompositorPopFrontFunc pop_front,
     GstVvasXTileCompositorAbortFrontFunc abort_front,
     GstVvasXTileCompositorMismatchFunc report_mismatch, gpointer user_data,
-    GstVvasTileCompositionIdentity
-    identities[GST_VVAS_TILE_COMPOSITION_TILE_COUNT])
+    guint n_tiles, GstVvasTileCompositionIdentity
+    identities[GST_VVAS_TILE_COMPOSITION_MAX_TILES])
 {
   g_return_val_if_fail (peek_front != NULL,
       GST_VVAS_XTILECOMPOSITOR_FRONTS_ERROR);
@@ -45,6 +45,9 @@ gst_vvas_xtilecompositor_align_fronts (GstVvasXTileCompositorPeekFrontFunc
       GST_VVAS_XTILECOMPOSITOR_FRONTS_ERROR);
   g_return_val_if_fail (identities != NULL,
       GST_VVAS_XTILECOMPOSITOR_FRONTS_ERROR);
+  g_return_val_if_fail (n_tiles > 0
+      && n_tiles <= GST_VVAS_TILE_COMPOSITION_MAX_TILES,
+      GST_VVAS_XTILECOMPOSITOR_FRONTS_ERROR);
 
   while (TRUE) {
     guint64 oldest_epoch = G_MAXUINT64;
@@ -52,7 +55,7 @@ gst_vvas_xtilecompositor_align_fronts (GstVvasXTileCompositorPeekFrontFunc
     gboolean popped = FALSE;
     guint tile;
 
-    for (tile = 0; tile < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; tile++) {
+    for (tile = 0; tile < n_tiles; tile++) {
       if (!peek_front (user_data, tile, &identities[tile]))
         return GST_VVAS_XTILECOMPOSITOR_FRONTS_NEED_DATA;
       oldest_epoch = MIN (oldest_epoch, identities[tile].epoch);
@@ -62,9 +65,9 @@ gst_vvas_xtilecompositor_align_fronts (GstVvasXTileCompositorPeekFrontFunc
     if (aligned)
       return GST_VVAS_XTILECOMPOSITOR_FRONTS_ALIGNED;
     if (report_mismatch)
-      report_mismatch (user_data, identities);
+      report_mismatch (user_data, n_tiles, identities);
 
-    for (tile = 0; tile < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; tile++) {
+    for (tile = 0; tile < n_tiles; tile++) {
       gboolean duplicate = FALSE;
       GstVvasTileCompositionResult abort_result;
       guint previous;
@@ -87,7 +90,7 @@ gst_vvas_xtilecompositor_align_fronts (GstVvasXTileCompositorPeekFrontFunc
         return GST_VVAS_XTILECOMPOSITOR_FRONTS_ERROR;
     }
 
-    for (tile = 0; tile < GST_VVAS_TILE_COMPOSITION_TILE_COUNT; tile++) {
+    for (tile = 0; tile < n_tiles; tile++) {
       if (identities[tile].epoch != oldest_epoch)
         continue;
       if (!pop_front (user_data, tile))

@@ -41,7 +41,6 @@
 #include <gst/vvas/gstvvasutils.h>
 #include <gst/vvas/gstvvasallocator.h>
 #include <gst/vvas/gstvvasoverlaymeta.h>
-#include <gst/vvas/gstvvastilecompositionleasemeta.h>
 #include <gst/vvas/gstvvascoreutils.h>
 #include <gst/vvas/gstvvaslogbridge.h>
 #include <vvas_core/vvas_memory.h>
@@ -224,69 +223,30 @@ static void gst_vvas_xoverlay_set_property (GObject * object, guint prop_id,
 static void gst_vvas_xoverlay_get_property (GObject * object, guint prop_id,
     GValue * value, GParamSpec * pspec);
 
-static GstFlowReturn
-gst_vvas_xoverlay_complete_tile_composition (GstVvas_XOverlay * self,
-    GstBuffer * buffer)
-{
-  GstVvasTileCompositionLeaseMeta *meta =
-      gst_buffer_get_vvas_tile_composition_lease_meta (buffer);
-  GstVvasTileCompositionResult result;
-
-  if (!meta ||
-      gst_vvas_tile_composition_lease_get_role (meta->lease) !=
-      GST_VVAS_TILE_COMPOSITION_LEASE_OUTPUT)
-    return GST_FLOW_OK;
-
-  result =
-      gst_vvas_tile_composition_coordinator_complete_processing (meta->lease);
-  if (result == GST_VVAS_TILE_COMPOSITION_RESULT_FLUSHING)
-    return GST_FLOW_FLUSHING;
-  if (result != GST_VVAS_TILE_COMPOSITION_RESULT_OK &&
-      result != GST_VVAS_TILE_COMPOSITION_RESULT_DUPLICATE) {
-    GST_ERROR_OBJECT (self, "failed to publish tile composition output: %s",
-        gst_vvas_tile_composition_result_name (result));
-    return GST_FLOW_ERROR;
-  }
-  return GST_FLOW_OK;
-}
-
+/* A VVAS BO exported as DMA-BUF is mapped through the DMA-BUF allocator,
+ * which bypasses the VVAS map hooks, and the XRT exporter does no CPU cache
+ * maintenance, so the cacheable BO must be synced around the CPU draw.
+ * Plain VVAS memory is synced by its own map hooks. Pass the memory from
+ * before any DMA-BUF alias: the alias shares the BO but is not recognised
+ * as VVAS memory. */
 static gboolean
-gst_vvas_xoverlay_sync_tile_composition (GstVvas_XOverlay * self,
-    GstBuffer * buffer, GstMapFlags flags)
+gst_vvas_xoverlay_sync_memory (GstVvas_XOverlay * self, GstMemory * memory,
+    GstMapFlags flags)
 {
-  GstVvasTileCompositionLeaseMeta *meta =
-      gst_buffer_get_vvas_tile_composition_lease_meta (buffer);
-  GstMemory *memory;
-
   g_return_val_if_fail (flags == GST_MAP_READ || flags == GST_MAP_WRITE, FALSE);
 
-  if (!meta ||
-      gst_vvas_tile_composition_lease_get_role (meta->lease) !=
-      GST_VVAS_TILE_COMPOSITION_LEASE_OUTPUT)
+  if (!memory || !gst_is_dmabuf_memory (memory) || !gst_is_vvas_memory (memory))
     return TRUE;
-  if (gst_buffer_n_memory (buffer) != 1) {
-    GST_ERROR_OBJECT (self,
-        "tile composition output must contain exactly one memory");
-    return FALSE;
-  }
-
-  memory = gst_buffer_peek_memory (buffer, 0);
-  if (!gst_is_vvas_memory (memory)) {
-    GST_ERROR_OBJECT (self, "tile composition output is not VVAS backed");
-    return FALSE;
-  }
 
   if (flags == GST_MAP_READ)
     gst_vvas_memory_set_sync_flag (memory, VVAS_SYNC_FROM_DEVICE);
 
   if (!gst_vvas_memory_sync_with_flags (memory, flags) ||
       (flags == GST_MAP_WRITE && !gst_vvas_memory_sync_bo (memory))) {
-    GST_ERROR_OBJECT (self, "failed to sync tile composition %s device",
+    GST_ERROR_OBJECT (self, "failed to sync memory %s device",
         flags == GST_MAP_READ ? "from" : "to");
     return FALSE;
   }
-  GST_LOG_OBJECT (self, "synced tile composition %s device",
-      flags == GST_MAP_READ ? "from" : "to");
   return TRUE;
 }
 
@@ -357,66 +317,6 @@ gst_vvas_xoverlay_apply_videometa_stride (GstVvas_XOverlay *self,
         stride, caps_stride);
   }
   return TRUE;
-}
-
-static VvasVideoFrame *
-gst_vvas_xoverlay_map_tile_composition (GstVvas_XOverlay * self,
-    GstBuffer * buffer, GstMapFlags flags, GstVideoFrame ** mapped_frame)
-{
-  GstVideoMeta *vmeta = gst_buffer_get_video_meta (buffer);
-  GstVideoFrame *frame = NULL;
-  VvasVideoFrame *vvas_frame = NULL;
-  VvasVideoInfo vinfo = { 0, };
-  VvasReturnType vret;
-  void *data[VVAS_VIDEO_MAX_PLANES] = { NULL };
-
-  g_return_val_if_fail (mapped_frame != NULL, NULL);
-  *mapped_frame = NULL;
-
-  if (!vmeta || vmeta->n_planes != 1 ||
-      vmeta->format != GST_VIDEO_INFO_FORMAT (self->priv->in_vinfo) ||
-      vmeta->width != (guint) GST_VIDEO_INFO_WIDTH (self->priv->in_vinfo) ||
-      vmeta->height != (guint) GST_VIDEO_INFO_HEIGHT (self->priv->in_vinfo) ||
-      (vmeta->format != GST_VIDEO_FORMAT_BGR &&
-          vmeta->format != GST_VIDEO_FORMAT_RGB) || vmeta->stride[0] <= 0) {
-    GST_ERROR_OBJECT (self,
-        "tile composition output has invalid packed RGB video metadata");
-    return NULL;
-  }
-
-  frame = g_new0 (GstVideoFrame, 1);
-  if (!gst_video_frame_map (frame, self->priv->in_vinfo, buffer, flags)) {
-    GST_ERROR_OBJECT (self, "failed to map tile composition output");
-    g_free (frame);
-    return NULL;
-  }
-
-  data[0] = GST_VIDEO_FRAME_PLANE_DATA (frame, 0);
-  vinfo.width = vmeta->width;
-  vinfo.height = vmeta->height;
-  vinfo.fmt = vmeta->format == GST_VIDEO_FORMAT_BGR ?
-      VVAS_VIDEO_FORMAT_BGR : VVAS_VIDEO_FORMAT_RGB;
-  vinfo.n_planes = 1;
-  vvas_frame =
-      vvas_video_frame_alloc_from_data (self->priv->vvas_ctx, &vinfo, data,
-      NULL, NULL, &vret);
-  if (!vvas_frame) {
-    GST_ERROR_OBJECT (self,
-        "failed to create mapped tile composition frame: %d", vret);
-    gst_video_frame_unmap (frame);
-    g_free (frame);
-    return NULL;
-  }
-
-  if (!gst_vvas_xoverlay_apply_videometa_stride (self, buffer, vvas_frame)) {
-    vvas_video_frame_free (vvas_frame);
-    gst_video_frame_unmap (frame);
-    g_free (frame);
-    return NULL;
-  }
-
-  *mapped_frame = frame;
-  return vvas_frame;
 }
 
 static gboolean
@@ -662,11 +562,9 @@ gst_vvas_xoverlay_generate_output (GstBaseTransform *trans, GstBuffer **outbuf)
   GstVvas_XOverlayPrivate *priv = self->priv;
   GstFlowReturn fret = GST_FLOW_OK;
   GstVvasOverlayMeta *overlay_meta;
-  GstVvasTileCompositionLeaseMeta *composition_meta;
-  gboolean composition_output;
   GstMapFlags map_flags;
   GstBuffer *inbuf = NULL;
-  GstVideoFrame *mapped_frame = NULL;
+  GstMemory *sync_mem = NULL;
   VvasOverlayFrameInfo *ovlinfo = NULL;
   VvasVideoFrame *vframe = NULL;
 
@@ -680,20 +578,16 @@ gst_vvas_xoverlay_generate_output (GstBaseTransform *trans, GstBuffer **outbuf)
 
   /* Read overlay metadata from inbuf */
   overlay_meta = gst_buffer_get_vvas_overlay_meta (inbuf);
-  composition_meta = gst_buffer_get_vvas_tile_composition_lease_meta (inbuf);
-  composition_output = composition_meta &&
-      gst_vvas_tile_composition_lease_get_role (composition_meta->lease) ==
-      GST_VVAS_TILE_COMPOSITION_LEASE_OUTPUT;
 
   /* If no overlay metadata return without further processing */
   if (!overlay_meta) {
-    fret = gst_vvas_xoverlay_complete_tile_composition (self, inbuf);
-    if (fret != GST_FLOW_OK)
-      goto error;
     *outbuf = inbuf;
     GST_LOG_OBJECT (self, "unable to get overlaymeta from input buffer");
     return GST_FLOW_OK;
   }
+
+  if (gst_buffer_n_memory (inbuf) == 1)
+    sync_mem = gst_memory_ref (gst_buffer_peek_memory (inbuf, 0));
 
   /* The helper may replace inbuf, so re-read metadata from the buffer
    * that will be mapped. */
@@ -702,12 +596,13 @@ gst_vvas_xoverlay_generate_output (GstBaseTransform *trans, GstBuffer **outbuf)
     goto error;
   }
   overlay_meta = gst_buffer_get_vvas_overlay_meta (inbuf);
-  composition_meta = gst_buffer_get_vvas_tile_composition_lease_meta (inbuf);
-  composition_output = composition_meta &&
-      gst_vvas_tile_composition_lease_get_role (composition_meta->lease) ==
-      GST_VVAS_TILE_COMPOSITION_LEASE_OUTPUT;
   if (!overlay_meta) {
     GST_ERROR_OBJECT (self, "overlay metadata missing after DMA-BUF alias");
+    fret = GST_FLOW_ERROR;
+    goto error;
+  }
+
+  if (!gst_vvas_xoverlay_sync_memory (self, sync_mem, GST_MAP_READ)) {
     fret = GST_FLOW_ERROR;
     goto error;
   }
@@ -715,30 +610,18 @@ gst_vvas_xoverlay_generate_output (GstBaseTransform *trans, GstBuffer **outbuf)
   /*Allocate memory for ovlerlay */
   ovlinfo = (VvasOverlayFrameInfo *) calloc (1, sizeof (VvasOverlayFrameInfo));
 
-  if (composition_output &&
-      !gst_vvas_xoverlay_sync_tile_composition (self, inbuf, GST_MAP_READ)) {
-    fret = GST_FLOW_ERROR;
-    goto error;
-  }
-
   map_flags =
       (GstMapFlags) (GST_MAP_READ | GST_VIDEO_FRAME_MAP_FLAG_NO_REF |
       GST_MAP_WRITE);
   /* get vvasframe form gst buffer */
-  if (composition_output)
-    vframe =
-        gst_vvas_xoverlay_map_tile_composition (self, inbuf, map_flags,
-        &mapped_frame);
-  else
-    vframe = vvas_videoframe_from_gstbuffer (priv->vvas_ctx, DEFAULT_MEM_BANK,
-        inbuf, self->priv->in_vinfo, map_flags);
+  vframe = vvas_videoframe_from_gstbuffer (priv->vvas_ctx, DEFAULT_MEM_BANK,
+      inbuf, self->priv->in_vinfo, map_flags);
   if (NULL == vframe) {
     GST_ERROR_OBJECT (self, "Cannot convert input GstBuffer to VvasVideoFrame");
     fret = GST_FLOW_ERROR;
     goto error;
   }
-  if (!composition_output &&
-      !gst_vvas_xoverlay_apply_videometa_stride (self, inbuf, vframe)) {
+  if (!gst_vvas_xoverlay_apply_videometa_stride (self, inbuf, vframe)) {
     fret = GST_FLOW_ERROR;
     goto error;
   }
@@ -773,17 +656,12 @@ gst_vvas_xoverlay_generate_output (GstBaseTransform *trans, GstBuffer **outbuf)
 
   vvas_video_frame_free (vframe);
   vframe = NULL;
-  if (mapped_frame) {
-    gst_video_frame_unmap (mapped_frame);
-    g_clear_pointer (&mapped_frame, g_free);
-  }
   free (ovlinfo);
   ovlinfo = NULL;
-  if (fret == GST_FLOW_OK &&
-      !gst_vvas_xoverlay_sync_tile_composition (self, inbuf, GST_MAP_WRITE))
+  if (!gst_vvas_xoverlay_sync_memory (self, sync_mem, GST_MAP_WRITE))
     fret = GST_FLOW_ERROR;
-  if (fret == GST_FLOW_OK)
-    fret = gst_vvas_xoverlay_complete_tile_composition (self, inbuf);
+  if (sync_mem)
+    gst_memory_unref (sync_mem);
 
   *outbuf = inbuf;
   return fret;
@@ -795,10 +673,8 @@ error:
     free (ovlinfo);
   if (vframe)
     vvas_video_frame_free (vframe);
-  if (mapped_frame) {
-    gst_video_frame_unmap (mapped_frame);
-    g_free (mapped_frame);
-  }
+  if (sync_mem)
+    gst_memory_unref (sync_mem);
   return fret;
 }
 

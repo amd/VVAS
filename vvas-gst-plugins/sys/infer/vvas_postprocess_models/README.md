@@ -25,7 +25,7 @@ that library.
   "library-path": "/usr/lib/libvvascore_postprocess_resnet50-1.0.so",
   "library-config": {
     "topk": 1,
-    "label-file-path": "/etc/vvas/configs/imagenet-classes-1000.txt"
+    "label-file-path": "/etc/vvas/configs/infer/imagenet-classes-1000.txt"
   }
 }
 ```
@@ -164,7 +164,7 @@ Example:
   "library-path": "/usr/lib/libvvascore_postprocess_resnet50-1.0.so",
   "library-config": {
     "topk": 5,
-    "label-file-path": "/etc/vvas/configs/imagenet-classes-1000.txt",
+    "label-file-path": "/etc/vvas/configs/infer/imagenet-classes-1000.txt",
     "disable-softmax": false
   }
 }
@@ -188,7 +188,7 @@ Example:
   "library-path": "/usr/lib/libvvascore_postprocess_resnet18-1.0.so",
   "library-config": {
     "topk": 1,
-    "label-file-path": "/etc/vvas/configs/imagenet-classes-1000.txt"
+    "label-file-path": "/etc/vvas/configs/infer/imagenet-classes-1000.txt"
   }
 }
 ```

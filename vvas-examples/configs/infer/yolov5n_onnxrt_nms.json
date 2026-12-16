@@ -35,7 +35,6 @@
       "type": "NMS",
       "nms-threshold": 0.4,
       "conf-threshold": 0.017,
-      "post-process-print": "false",
       "model-params": {
         "is-obj-score-included": "true",
         "grid-shape": [
